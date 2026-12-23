@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wx-digest"
+version = "0.1.0"
+description = "macOS WeChat 4.x local chat and image extractor with per-sender interleaved digest and optional multimodal LLM summarization"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+crypto = [
+    "pycryptodome>=3.19",
+    "zstandard>=0.22",
+]
+vision = [
+    "pillow>=10.0",
+]
+all = [
+    "pycryptodome>=3.19",
+    "zstandard>=0.22",
+    "pillow>=10.0",
+]
+
+[project.scripts]
+wx-digest = "wx_digest.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["wx_digest*"]

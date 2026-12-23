@@ -1,0 +1,393 @@
+"""Optional multimodal LLM summarization for a digest output directory.
+
+Uses stdlib urllib only. Supports OpenAI-compatible /chat/completions and
+Anthropic-compatible /v1/messages endpoints. API keys come from CLI flags, env
+vars, or (only with explicit --use-chatlog-llm) chatlog-server.json and are never
+written to output files or logs.
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+from . import toolkit as tk
+
+BATCH_SYSTEM_PROMPT = """你是严谨的中文投研与信息整理助手。用户会给你某群聊中某位发言人在一个时间段内的连续发言（含图片、引用回复、链接卡片、合并转发清单，以及标注为“上下文”的其他群友发言）。
+要求：
+1. 按发言顺序逐块提取信息，图片要仔细看并提取其中的标题、关键观点、核心数字、标的/公司/机构名称、报告出处和链接。
+2. 严格区分【本人原创观点/评论】与【他转发的资料/新闻/研报内容】，不要把转发文章的观点写成他自己的判断。
+3. 引用回复要结合被引用的原文理解他在回应谁、回应什么；上下文仅作背景，不要把别人的话算到他头上。
+4. 数字、百分比、价格、股票代码、型号、日期务必忠实于图片和文本；看不清或缩略图太模糊的地方明确标注“不清晰/待核实”，绝不编造。
+5. 留意相邻条目的主题关联（配文标签常在图片之前或紧挨前后），合并同一主题的文字与图片，同时保留消息锚点编号（如 M003）便于回溯。
+6. 直接输出本批的详细 Markdown 笔记（按主题小标题分节，每节给要点列表），不要寒暄，不要复述本提示词。"""
+
+REDUCE_SYSTEM_PROMPT = """你是严谨的中文投研与信息总结助手。现在给你同一段群聊发言分批提取后的全部笔记、运行元数据和自动提取的链接清单。
+请综合成一份结构清晰、信息密度高的最终中文汇总报告（Markdown），要求：
+1. 标题自拟为「核心摘要」开头（不要一级大标题之外的寒暄），先用 5-8 条要点给出最重要的结论与信号。
+2. 设「本人原创观点与讨论」一节，单独提炼这位发言者自己说的话、交易/技术判断、观点变化与关心的问题；与转发资料严格区分。
+3. 设「主题深挖 / 转发内容提取」一节，把跨批次重复出现的同一主题合并（如某公司财报、某项政策、某个模型/产品发布），保留关键数据、出处、报告名、标的和链接。
+4. 设「重要图片索引」一节，列出最有信息量的图片（引用图片文件名或消息锚点 Mxxx），每张一句话说明价值，并指出哪些只是缩略图、细节需复核。
+5. 设「链接与资料清单」一节，汇总可点击链接、公告/文件/研报标题和合并转发内包含的 PDF/文件名称。
+6. 设「注意事项与待核实项」一节，如实列出：缩略图受限内容、原帖未证实的消息、同秒集中入库导致的时间戳异常等（仅保留数据中真实存在的问题，不要编造问题）。
+7. 所有结论都必须来自提供的笔记；若不同批次对同一主题有冲突或重复，合并时以更完整的版本为准并避免重复堆砌。直接输出 Markdown 正文。"""
+
+
+def resolve_llm_config(
+    base_url: str | None = None,
+    api_key: str | None = None,
+    model: str | None = None,
+    api_format: str = "auto",
+    use_chatlog_llm: bool = False,
+    chatlog_home: str = "~/.chatlog",
+) -> dict:
+    cfg = {}
+    if use_chatlog_llm:
+        cfg_path = os.path.join(os.path.expanduser(chatlog_home), "chatlog-server.json")
+        if not os.path.exists(cfg_path):
+            raise RuntimeError(f"找不到 chatlog 配置文件: {cfg_path}")
+        with open(cfg_path, encoding="utf-8") as f:
+            raw = json.load(f)
+        cfg = {
+            "base_url": raw.get("llm_base_url"),
+            "api_key": raw.get("llm_api_key"),
+            "model": raw.get("llm_model"),
+        }
+
+    base_url = base_url or os.environ.get("WX_DIGEST_LLM_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or cfg.get("base_url")
+    api_key = (
+        api_key
+        or os.environ.get("WX_DIGEST_LLM_API_KEY")
+        or os.environ.get("OPENAI_API_KEY")
+        or os.environ.get("ANTHROPIC_API_KEY")
+        or cfg.get("api_key")
+    )
+    model = model or os.environ.get("WX_DIGEST_LLM_MODEL") or os.environ.get("OPENAI_MODEL") or cfg.get("model")
+
+    fmt = (api_format or "auto").lower()
+    if fmt == "auto":
+        low = (base_url or "").lower()
+        fmt = "anthropic" if ("/anthropic" in low or "anthropic.com" in low) else "openai"
+    if fmt not in ("openai", "anthropic"):
+        raise RuntimeError(f"不支持的 llm api format: {api_format}")
+
+    missing = [k for k, v in (("base_url", base_url), ("api_key", api_key), ("model", model)) if not v]
+    if missing:
+        raise RuntimeError(
+            f"缺少大模型配置: {', '.join(missing)}。请通过 --llm-base-url / --llm-api-key / --llm-model "
+            f"或环境变量 WX_DIGEST_LLM_* / OPENAI_API_KEY 传入，或显式加 --use-chatlog-llm 复用 chatlog 配置。"
+        )
+    return {"base_url": base_url, "api_key": api_key, "model": model, "api_format": fmt}
+
+
+def endpoint_url(base_url: str, api_format: str) -> str:
+    u = base_url.rstrip("/")
+    if api_format == "openai":
+        if u.endswith("/chat/completions"):
+            return u
+        if not urllib.parse.urlparse(u).path:
+            return u + "/v1/chat/completions"
+        return u + "/chat/completions"
+    if u.endswith("/v1/messages") or u.endswith("/messages"):
+        return u
+    if u.endswith("/v1"):
+        return u + "/messages"
+    return u + "/v1/messages"
+
+
+def call_chat(config: dict, system_prompt: str, blocks: list[tuple], max_tokens: int = 8192, timeout: int = 240, retries: int = 2) -> str:
+    """blocks is a list of ('text', str) and ('image', path_or_bytes) tuples."""
+    url = endpoint_url(config["base_url"], config["api_format"])
+    fmt = config["api_format"]
+    content = []
+    for kind, val in blocks:
+        if kind == "text":
+            if not val:
+                continue
+            content.append({"type": "text", "text": val})
+        elif kind == "image_bytes":
+            raw_bytes, media_type = val
+            b64 = base64.b64encode(raw_bytes).decode("ascii")
+            if fmt == "openai":
+                content.append({"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{b64}"}})
+            else:
+                content.append({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": b64}})
+        elif kind == "image":
+            for raw_bytes, media_type in prepare_image_parts(val):
+                b64 = base64.b64encode(raw_bytes).decode("ascii")
+                if fmt == "openai":
+                    content.append({"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{b64}"}})
+                else:
+                    content.append({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": b64}})
+
+    if fmt == "openai":
+        payload = {
+            "model": config["model"],
+            "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": content}],
+            "temperature": 0.2,
+        }
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {config['api_key']}"}
+    else:
+        payload = {
+            "model": config["model"],
+            "system": system_prompt,
+            "messages": [{"role": "user", "content": content}],
+            "max_tokens": max_tokens,
+            "temperature": 0.2,
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "x-api-key": config["api_key"],
+            "anthropic-version": "2023-06-01",
+        }
+
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    last_err = None
+    for attempt in range(retries + 1):
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            return _extract_text(data, fmt)
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", errors="replace")[:600]
+            except Exception:  # noqa: BLE001
+                pass
+            last_err = RuntimeError(f"LLM HTTP {e.code} ({url}): {detail}")
+            if e.code not in (408, 409, 429) and e.code < 500:
+                break
+        except (urllib.error.URLError, TimeoutError) as e:
+            last_err = RuntimeError(f"LLM 网络请求失败 ({url}): {e}")
+        if attempt < retries:
+            time.sleep(2 ** attempt)
+    raise last_err
+
+
+def _extract_text(data: dict, api_format: str) -> str:
+    if api_format == "openai":
+        choices = data.get("choices") or []
+        if choices:
+            msg = choices[0].get("message") or {}
+            c = msg.get("content")
+            if isinstance(c, str) and c.strip():
+                return c.strip()
+            if isinstance(c, list):
+                parts = [x.get("text", "") for x in c if isinstance(x, dict) and x.get("type") in ("text", None)]
+                txt = "\n".join(p for p in parts if p).strip()
+                if txt:
+                    return txt
+        raise RuntimeError(f"OpenAI 兼容响应中未找到文本内容: {json.dumps(data, ensure_ascii=False)[:500]}")
+    content = data.get("content")
+    if isinstance(content, list):
+        parts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+        txt = "\n".join(p for p in parts if p).strip()
+        if txt:
+            return txt
+    raise RuntimeError(f"Anthropic 兼容响应中未找到 text 块: {json.dumps(data, ensure_ascii=False)[:500]}")
+
+
+def prepare_image_parts(path: str, max_height: int = 6000, max_bytes: int = 3_500_000, max_width: int = 1568) -> list[tuple[bytes, str]]:
+    """Return list of (bytes, media_type), slicing very tall screenshots with slight overlap."""
+    try:
+        from PIL import Image  # type: ignore
+    except ImportError:
+        raw = Path(path).read_bytes()
+        if len(raw) > max_bytes:
+            raise RuntimeError(f"图片 {path} 超过 {max_bytes} 字节且未安装 Pillow 无法压缩/切片，请 pip install pillow")
+        ext = os.path.splitext(path)[1].lower()
+        mt = "image/png" if ext == ".png" else ("image/gif" if ext == ".gif" else "image/jpeg")
+        return [(raw, mt)]
+
+    im = Image.open(path).convert("RGB")
+    w, h = im.size
+    slices = []
+    if h > max_height:
+        overlap = min(120, int(max_height * 0.04))
+        step = max(1, max_height - overlap)
+        y = 0
+        while y < h:
+            bottom = min(h, y + max_height)
+            slices.append(im.crop((0, y, w, bottom)))
+            if bottom >= h:
+                break
+            y += step
+    else:
+        slices = [im]
+
+    out = []
+    for s in slices:
+        sw, sh = s.size
+        if sw > max_width:
+            nh = max(1, int(sh * (max_width / sw)))
+            s = s.resize((max_width, nh), Image.LANCZOS)
+        for q in (85, 72, 58, 45):
+            buf = io.BytesIO()
+            s.save(buf, format="JPEG", quality=q)
+            b = buf.getvalue()
+            if len(b) <= max_bytes:
+                break
+        out.append((b, "image/jpeg"))
+    return out
+
+
+def _message_plain_for_llm(idx: int, m: dict, context_char_threshold: int = 30) -> str:
+    lines = [f"[M{idx:03d}] {m['time']} · 类型{('图片' if m['type'] == 3 else ('引用回复' if m.get('quote') else m['type']))}"]
+    if m.get("quote"):
+        lines.append("本人回复：" + (m.get("reply") or m.get("content") or ""))
+        q = m["quote"]
+        lines.append(f"被引用消息（{q.get('sender') or '群友'}）：{q.get('content') or ''}")
+    elif m["type"] == 3:
+        q = m.get("imageQuality", "missing")
+        qlabel = {"original": "原图", "hd": "高清图", "thumbnail": "缩略图（低分辨率）", "missing": "未找到"}.get(q, q)
+        lines.append(f"（图片如下，画质：{qlabel}，文件：{m.get('imageFile') or '无'}）")
+    else:
+        lines.append(m.get("content") or "")
+        if m.get("url"):
+            lines.append(f"链接 URL：{m['url']}")
+        for it in m.get("items") or []:
+            lines.append(f"  - {it}")
+    ctx = m.get("context") or {}
+    plain_len = len((m.get("content") or "").strip())
+    if (ctx.get("before") or ctx.get("after")) and (plain_len <= context_char_threshold or m.get("quote")):
+        lines.append("周边群友发言（仅背景，非本人所说）：")
+        for c in (ctx.get("before", []) + ctx.get("after", []))[:8]:
+            lines.append(f"  · {c['time']} {c['senderName']}: {c['content'][:180]}")
+    return "\n".join(lines)
+
+
+def build_batches(messages: list[dict], out_dir: str, batch_messages: int = 10, batch_images: int = 8) -> list[list[int]]:
+    batches = []
+    cur = []
+    cur_imgs = 0
+    for i, m in enumerate(messages):
+        has_img = 1 if (m.get("type") == 3 and m.get("imageFile")) else 0
+        if cur and (len(cur) >= batch_messages or (cur_imgs + has_img > batch_images and cur_imgs > 0)):
+            batches.append(cur)
+            cur, cur_imgs = [], 0
+        cur.append(i)
+        cur_imgs += has_img
+    if cur:
+        batches.append(cur)
+    return batches
+
+
+def build_batch_blocks(meta: dict, messages: list[dict], indices: list[int], out_dir: str, batch_no: int, total_batches: int, max_height: int, max_bytes: int) -> list[tuple]:
+    header = (
+        f"会话：{meta['talkerName']}；发言人：{meta['senderLabel']}；总范围：{meta['start']} ~ {meta['end']}。"
+        f"当前为第 {batch_no}/{total_batches} 批（消息编号 M{indices[0]+1:03d} 起）。"
+        "下面按顺序给出文字与图片（每条图片前一行文字已注明对应编号与画质），请提取本批详细笔记。"
+    )
+    blocks: list[tuple] = [("text", header)]
+    for i in indices:
+        m = messages[i]
+        blocks.append(("text", _message_plain_for_llm(i, m)))
+        if m.get("imageFile"):
+            p = os.path.join(out_dir, m["imageFile"])
+            if os.path.isfile(p):
+                for raw_bytes, mt in prepare_image_parts(p, max_height=max_height, max_bytes=max_bytes):
+                    blocks.append(("image_bytes", (raw_bytes, mt)))
+    blocks.append(("text", f"以上是第 {batch_no}/{total_batches} 批的全部内容，请现在按系统要求输出本批 Markdown 提取笔记。"))
+    return blocks
+
+
+def summarize_digest(
+    out_dir: str,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    model: str | None = None,
+    api_format: str = "auto",
+    use_chatlog_llm: bool = False,
+    chatlog_home: str = "~/.chatlog",
+    batch_messages: int = 10,
+    batch_images: int = 8,
+    max_height: int = 6000,
+    max_bytes: int = 3_500_000,
+    extra_prompt: str = "",
+    timeout: int = 240,
+) -> dict:
+    manifest_path = os.path.join(out_dir, "manifest.json")
+    messages_path = os.path.join(out_dir, "messages.json")
+    for p in (manifest_path, messages_path):
+        if not os.path.exists(p):
+            raise RuntimeError(f"目录缺少 {os.path.basename(p)}，请先运行 wx-digest digest 生成底稿")
+
+    meta = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    messages = json.loads(Path(messages_path).read_text(encoding="utf-8"))
+    if not messages:
+        raise RuntimeError("messages.json 为空，没有可总结的消息")
+
+    config = resolve_llm_config(base_url, api_key, model, api_format, use_chatlog_llm, chatlog_home)
+    batches = build_batches(messages, out_dir, batch_messages=batch_messages, batch_images=batch_images)
+    tk.info(f"开始调用多模态大模型 ({config['api_format']} · {config['model']})，共 {len(batches)} 批...")
+
+    notes = []
+    for bi, indices in enumerate(batches, 1):
+        blocks = build_batch_blocks(meta, messages, indices, out_dir, bi, len(batches), max_height, max_bytes)
+        if extra_prompt:
+            blocks.insert(1, ("text", f"用户额外关注点：{extra_prompt}"))
+        tk.info(f"  批次 {bi}/{len(batches)}：{len(indices)} 条消息...")
+        text = call_chat(config, BATCH_SYSTEM_PROMPT, blocks, timeout=timeout)
+        notes.append(f"## 第 {bi} 批（M{indices[0]+1:03d}–M{indices[-1]+1:03d}）\n\n{text}")
+
+    stats_brief = json.dumps(meta.get("stats", {}), ensure_ascii=False, indent=2)
+    lists_path = os.path.join(out_dir, "extracted_lists.json")
+    lists_brief = Path(lists_path).read_text(encoding="utf-8") if os.path.exists(lists_path) else "{}"
+    reduce_blocks = [(
+        "text",
+        f"数据背景：会话 {meta['talkerName']}，发言人 {meta['senderLabel']}，时间范围 {meta['start']} ~ {meta['end']}。\n"
+        f"统计信息：\n{stats_brief}\n\n自动提取的链接/文件/合并转发清单：\n{lists_brief}\n\n"
+        + (f"用户特别要求：{extra_prompt}\n\n" if extra_prompt else "")
+        + "以下是全部批次的详细笔记，请综合成最终汇总报告：\n\n"
+        + "\n\n---\n\n".join(notes),
+    )]
+    tk.info("正在汇总各批笔记生成最终报告...")
+    final_md = call_chat(config, REDUCE_SYSTEM_PROMPT, reduce_blocks, max_tokens=16384, timeout=timeout)
+
+    summary_path = os.path.join(out_dir, "summary.md")
+    Path(summary_path).write_text(final_md.rstrip() + "\n", encoding="utf-8")
+    Path(out_dir, "summary_batches.md").write_text("\n\n---\n\n".join(notes) + "\n", encoding="utf-8")
+
+    timeline_path = os.path.join(out_dir, "timeline.md")
+    timeline_md = Path(timeline_path).read_text(encoding="utf-8") if os.path.exists(timeline_path) else ""
+    body_start = timeline_md.find("## 数据概览与注意事项")
+    body = timeline_md[body_start:] if body_start >= 0 else timeline_md
+    Path(out_dir, "report.md").write_text(f"# {meta['talkerName']} · {meta['senderLabel']} 汇总报告\n\n" + final_md.rstrip() + "\n\n---\n\n# 附录：原始图文时间线\n\n" + body, encoding="utf-8")
+
+    Path(out_dir, "llm_info.json").write_text(json.dumps({
+            "model": config["model"],
+            "baseUrl": config["base_url"],
+            "apiFormat": config["api_format"],
+            "batches": len(batches),
+            "generatedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    res = {"summary": summary_path, "report": os.path.join(out_dir, "report.md"), "batches": len(batches), "model": config["model"]}
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return res
+
+
+def cmd_summarize(args) -> dict:
+    return summarize_digest(
+        args.dir,
+        base_url=getattr(args, "llm_base_url", None),
+        api_key=getattr(args, "llm_api_key", None),
+        model=getattr(args, "llm_model", None),
+        api_format=getattr(args, "llm_api_format", "auto"),
+        use_chatlog_llm=getattr(args, "use_chatlog_llm", False),
+        chatlog_home=args.chatlog_home,
+        batch_messages=getattr(args, "batch_messages", 10),
+        batch_images=getattr(args, "batch_images", 8),
+        max_height=getattr(args, "max_image_height", 6000),
+        max_bytes=int(getattr(args, "max_image_mb", 3.5) * 1024 * 1024),
+        extra_prompt=getattr(args, "prompt", "") or "",
+        timeout=getattr(args, "timeout", 240),
+    )
