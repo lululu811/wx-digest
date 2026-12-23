@@ -1,4 +1,4 @@
-"""One-shot chat + image digest pipeline built on toolkit primitives.
+"""One-shot chat + image digest pipeline built on focused local modules.
 
 Produces a deterministic, self-contained timeline (Markdown / JSON / TXT) with
 decrypted images, quote/card/merged-forward expansion, nearby group context for
@@ -8,53 +8,138 @@ delegated to wx_digest.llm.
 
 from __future__ import annotations
 
+import argparse
 import datetime as dt
 import json
 import os
 import re
-import shutil
 from collections import Counter, defaultdict
-from pathlib import Path
+from dataclasses import dataclass
 
-from . import toolkit as tk
+from . import bundle, db_source, image_keys, image_store, llm, messages
+from .console import die, info
+from .options import GlobalOptions
 
-QUALITY_LABELS = {
-    "original": "原图",
-    "hd": "高清图",
-    "thumbnail": "缩略图",
-    "missing": "未找到本地文件",
-}
+
+@dataclass(frozen=True)
+class DigestOptions:
+    talker: str
+    out: str
+    sender: str | None = None
+    start: str = "yesterday"
+    end: str = "today"
+    keyword: str | None = None
+    context_count: int = 4
+    context_span: int = 3600
+    context_char_threshold: int = 30
+    context_all: bool = False
+    cluster_threshold: int = 8
+    allow_thumbs: bool = True
+    keep_wxgf: bool = False
+    first: bool = False
+    summarize: bool = False
+    use_chatlog_llm: bool = False
+    llm_base_url: str | None = None
+    llm_api_key: str | None = None
+    llm_model: str | None = None
+    llm_api_format: str = "auto"
+    batch_messages: int = 10
+    batch_images: int = 8
+    max_image_height: int = 6000
+    max_image_mb: float = 3.5
+    timeout: int = 240
+    prompt: str = ""
+
+
+def _options_from_namespace(args) -> DigestOptions:
+    return DigestOptions(
+        talker=args.talker,
+        out=args.out,
+        sender=args.sender,
+        start=args.start,
+        end=args.end,
+        keyword=args.keyword,
+        context_count=args.context_count,
+        context_span=args.context_span,
+        context_char_threshold=args.context_char_threshold,
+        context_all=args.context_all,
+        cluster_threshold=args.cluster_threshold,
+        allow_thumbs=args.allow_thumbs,
+        keep_wxgf=args.keep_wxgf,
+        first=args.first,
+        summarize=args.summarize,
+        use_chatlog_llm=args.use_chatlog_llm,
+        llm_base_url=args.llm_base_url,
+        llm_api_key=args.llm_api_key,
+        llm_model=args.llm_model,
+        llm_api_format=args.llm_api_format,
+        batch_messages=args.batch_messages,
+        batch_images=args.batch_images,
+        max_image_height=args.max_image_height,
+        max_image_mb=args.max_image_mb,
+        timeout=args.timeout,
+        prompt=args.prompt,
+    )
+
+
+def register_cli(subparsers) -> None:
+    p = subparsers.add_parser(
+        "digest",
+        help="一键生成指定群/人的图文汇总底稿（时间线+解密图片+上下文+卡片/合并转发展开）",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    p.add_argument("--talker", required=True, help="群名/联系人昵称/备注/wxid/chatroom id（模糊匹配多个时会列出候选）")
+    p.add_argument("--sender", default=None, help="只看某人的发言（昵称/备注/wxid）；不传则导出该群全体成员")
+    p.add_argument("--start", default="yesterday", help="开始时间：YYYY-MM-DD、'YYYY-MM-DD HH:MM'、today/yesterday（可带 HH:MM）。默认昨天")
+    p.add_argument("--end", default="today", help="结束时间（仅给日期默认包含到当天 23:59:59）。默认今天")
+    p.add_argument("--keyword", default=None, help="只保留正文包含该关键词的目标发言（上下文仍按原群顺序匹配）")
+    p.add_argument("--context-count", type=int, default=4, help="每条目标发言最多附带前后各几条其他群友发言（写入 JSON 及短消息 Markdown）")
+    p.add_argument("--context-span", type=int, default=3600, help="查找周边上下文的最大时间窗口（秒）")
+    p.add_argument("--context-char-threshold", type=int, default=30, help="正文长度不超过该字符数时在 Markdown 中自动展开上下文")
+    p.add_argument("--context-all", action="store_true", help="在 Markdown 中对所有消息都展开上下文折叠块")
+    p.add_argument("--cluster-threshold", type=int, default=8, help="同一秒消息数达到该值时标记为疑似批量转发/同步时间簇")
+    p.add_argument("--no-thumbs", action="store_false", dest="allow_thumbs", default=True, help="禁用缩略图回退（只要原图/高清图，缺失标为 missing）")
+    p.add_argument("--keep-wxgf", action="store_true", help="保留 wxgf 中间文件")
+    p.add_argument("--out", required=True, help="输出目录（建议放在仓库的 output/ 下，已被 .gitignore 忽略）")
+    p.add_argument("--first", action="store_true", help="名称模糊匹配多个候选时直接取第一个")
+    p.add_argument("--summarize", action="store_true", help="导出后立即调用多模态大模型生成 summary.md 并合成完整 report.md")
+    llm.add_llm_options(p)
+    p.set_defaults(func=_run_cli)
+
+
+def _run_cli(global_options: GlobalOptions, args) -> None:
+    cmd_digest(global_options, _options_from_namespace(args))
 
 
 def _looks_like_id(s: str) -> bool:
     return bool(re.match(r"^[A-Za-z0-9_@.\-]{4,64}$", s))
 
 
-def resolve_targets(db_dir: str, args) -> dict:
-    contacts = tk.load_contact_map(db_dir)
-    rooms = tk.list_chatrooms(db_dir)
+def resolve_targets(db_dir: str, *, talker_query: str, sender_query: str | None, first: bool) -> dict:
+    contacts = messages.load_contact_map(db_dir)
+    rooms = messages.list_chatrooms(db_dir)
     merged = {**contacts, **rooms}
 
-    talker = args.talker
+    talker = talker_query
     if talker not in merged and not talker.endswith("@chatroom"):
-        talker = tk.resolve_entity(args.talker, merged, "聊天对象", args.first)
+        talker = messages.resolve_entity(talker_query, merged, "聊天对象", first)
     talker_name = (contacts.get(talker) or rooms.get(talker, {})).get("display", talker)
 
     sender_wxid = None
     sender_label = "全部成员"
-    if args.sender:
-        sender_wxid = args.sender
-        sender_label = args.sender
+    if sender_query:
+        sender_wxid = sender_query
+        sender_label = sender_query
         if sender_wxid not in contacts:
             try:
-                sender_wxid = tk.resolve_entity(args.sender, contacts, "联系人", args.first)
-            except SystemExit:
-                if _looks_like_id(args.sender):
-                    sender_wxid = args.sender
+                sender_wxid = messages.resolve_entity(sender_query, contacts, "联系人", first)
+            except messages.TargetNotFoundError:
+                if _looks_like_id(sender_query):
+                    sender_wxid = sender_query
                 else:
                     raise
         c = contacts.get(sender_wxid, {})
-        sender_label = c.get("display") or args.sender
+        sender_label = c.get("display") or sender_query
 
     return {
         "talker": talker,
@@ -62,49 +147,6 @@ def resolve_targets(db_dir: str, args) -> dict:
         "sender": sender_wxid,
         "senderLabel": sender_label,
     }
-
-
-def query_group_rows(db_dir: str, talker: str, start_ts: int, end_ts: int) -> list[dict]:
-    """Fetch all non-system group rows in [start_ts, end_ts], sorted by (create_time, local_id)."""
-    tname = tk.message_table_name(talker)
-    rows = []
-    for db in tk.iter_message_dbs(db_dir):
-        con = tk.open_ro(db)
-        try:
-            if not con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (tname,)).fetchone():
-                continue
-            id_map = {r[0]: r[1] for r in con.execute("SELECT rowid, user_name FROM Name2Id")}
-            sql = (
-                f"SELECT local_id, server_id, local_type, real_sender_id, create_time, message_content, compress_content "
-                f"FROM {tname} WHERE create_time >= ? AND create_time <= ? ORDER BY create_time ASC, local_id ASC"
-            )
-            for r in con.execute(sql, (start_ts, end_ts)):
-                lt = r[2] % 4294967296
-                if lt in (10000, 10002):
-                    continue
-                u = id_map.get(r[3], str(r[3]))
-                txt = tk.read_msg_content(r[5], r[6])
-                content, extra = tk.format_message(r[2], u, txt)
-                ts = dt.datetime.fromtimestamp(r[4])
-                rows.append({
-                    "_key": (os.path.basename(db), r[0]),
-                    "localId": r[0],
-                    "serverId": r[1],
-                    "time": ts.strftime("%Y-%m-%d %H:%M:%S"),
-                    "date": ts.strftime("%Y-%m-%d"),
-                    "ts": r[4],
-                    "talker": talker,
-                    "sender": u,
-                    "senderName": None,
-                    "type": lt,
-                    "subType": r[2] >> 32,
-                    "content": content,
-                    **extra,
-                })
-        finally:
-            con.close()
-    rows.sort(key=lambda x: (x["ts"], x["localId"]))
-    return rows
 
 
 def _ctx_brief(rows: list[dict], contacts: dict) -> dict:
@@ -155,278 +197,44 @@ def find_timestamp_clusters(items: list[dict], min_count: int = 8) -> list[dict]
     return clusters
 
 
-def export_target_images(db_dir: str, data_dir: str, out_dir: str, image_rows: list[dict], args) -> list[dict]:
-    """Decrypt images for the given target rows (in timeline order) and attach imageFile/imageQuality."""
-    image_dir = os.path.join(out_dir, "images")
-    raw_dir = os.path.join(image_dir, "_tmp")
-    os.makedirs(raw_dir, exist_ok=True)
-
-    rec = tk.get_image_keys(args, force_recompute=False)
-    aes_key = bytes.fromhex(rec["aes_key_bytes_hex"])
-    xor_key = int(rec["xor_key"])
-
-    res_db = os.path.join(db_dir, "message", "message_resource.db")
-    rcon = tk.open_ro(res_db)
-    manifest = []
-    raw_wxgf = []
-    final_map = {}
-
-    try:
-        disk_by_size = tk.build_disk_dat_index(data_dir)
-        for img_idx, row in enumerate(image_rows):
-            svid, ct = row["serverId"], row["ts"]
-            src_path, quality = tk.locate_dat_for_message(rcon, disk_by_size, svid, ct)
-            if src_path and not args.allow_thumbs and quality == "thumbnail":
-                src_path, quality = None, "missing"
-            if not src_path:
-                quality = "missing"
-
-            ts_str = dt.datetime.fromtimestamp(ct).strftime("%Y%m%d_%H%M%S")
-            base_name = f"{ts_str}_{img_idx:04d}"
-            status = "skipped"
-            final_tmp = None
-            if src_path:
-                try:
-                    payload = tk.decrypt_dat_bytes(Path(src_path).read_bytes(), aes_key, xor_key)
-                    final_tmp, kind = tk.save_decrypted_payload(payload, os.path.join(raw_dir, base_name))
-                    if final_tmp and kind == "wxgf":
-                        raw_wxgf.append(final_tmp)
-                    if final_tmp:
-                        status = "ok"
-                        final_map[str(img_idx)] = final_tmp
-                except Exception as e:  # noqa: BLE001
-                    tk.info(f"图片解密失败 msg={row['localId']} {src_path}: {e}")
-                    status = "error"
-                    quality = "missing"
-
-            manifest.append({
-                "idx": img_idx,
-                "msgKey": list(row["_key"]),
-                "localId": row["localId"],
-                "time": row["time"],
-                "serverId": svid,
-                "sender": row["sender"],
-                "source_dat": src_path,
-                "quality": quality,
-                "status": status,
-                "_tmp_file": final_tmp,
-            })
-    finally:
-        rcon.close()
-
-    tk.finish_wxgf_batch(raw_wxgf, final_map, raw_dir, getattr(args, "keep_wxgf", False))
-
-    by_key = {}
-    for item in manifest:
-        ikey = tuple(item["msgKey"])
-        tmp_file = final_map.get(str(item["idx"])) or item.get("_tmp_file")
-        rel_file = None
-        if tmp_file and os.path.exists(tmp_file):
-            ext = os.path.splitext(tmp_file)[1].lower() or ".jpg"
-            ts_compact = item["time"].replace("-", "").replace(":", "").replace(" ", "_")
-            final_name = f"{ts_compact}_{item['idx']:04d}{ext}"
-            dest = os.path.join(image_dir, final_name)
-            if os.path.abspath(tmp_file) != os.path.abspath(dest):
-                shutil.move(tmp_file, dest)
-            rel_file = f"images/{final_name}"
-            item["file"] = dest
-        else:
-            item["file"] = None
-        item["rel_file"] = rel_file
-        item.pop("_tmp_file", None)
-        by_key[ikey] = item
-
-    try:
-        if os.path.isdir(raw_dir) and not os.listdir(raw_dir):
-            os.rmdir(raw_dir)
-    except OSError:
-        pass
-
-    Path(os.path.join(image_dir, "index.json")).write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    for row in image_rows:
-        it = by_key.get(tuple(row["_key"]))
-        if it:
-            row["imageFile"] = it["rel_file"]
-            row["imageQuality"] = it["quality"]
-            row["imageStatus"] = it["status"]
-    return manifest
-
-
-def clean_public_row(row: dict, contacts: dict) -> dict:
-    out = {k: v for k, v in row.items() if not k.startswith("_") and k != "ts"}
-    out["senderName"] = row.get("senderName") or contacts.get(row["sender"], {}).get("display", row["sender"])
-    if out.get("type") == 3:
-        out.setdefault("imageFile", None)
-        out.setdefault("imageQuality", "missing")
-    return out
-
-
-def _render_message_body(pub: dict) -> str:
-    lines = []
-    if pub.get("quote"):
-        q = pub["quote"]
-        lines.append(pub.get("reply") or pub.get("content", ""))
-        qtxt = (q.get("content") or "").strip().replace("\n", "\n> ")
-        lines.append(f"> 引用 {q.get('sender') or '群友'}：{qtxt}")
-    elif pub.get("type") == 3:
-        q = pub.get("imageQuality", "missing")
-        qlabel = QUALITY_LABELS.get(q, q)
-        lines.append(f"**图片（{qlabel}）**")
-        if pub.get("imageFile"):
-            lines.append(f"![{pub['time']}]({pub['imageFile']})")
-        if q == "thumbnail":
-            lines.append("> ⚠️ 本机仅下载了缩略图，未下载原图，图中细小文字可能不清晰。")
-        elif q == "missing":
-            lines.append("> ⚠️ 本地磁盘未找到对应图片缓存文件（可能已过期或从未下载）。")
-    else:
-        lines.append(pub.get("content", ""))
-        if pub.get("url"):
-            lines.append(f"- 链接：<{pub['url']}>")
-        if pub.get("file_size"):
-            mb = pub["file_size"] / (1024 * 1024)
-            lines.append(f"- 文件大小：{mb:.2f} MB" if mb >= 1 else f"- 文件大小：{pub['file_size']} B")
-        for it in pub.get("items") or []:
-            lines.append(f"- {it}")
-    return "\n".join(lines).strip()
-
-
-def render_timeline_md(meta: dict, public_rows: list[dict], context_all: bool, context_threshold: int) -> str:
-    stats = meta["stats"]
-    lines = [
-        f"# {meta['talkerName']} · {meta['senderLabel']} 图文时间线",
-        "",
-        "## 数据概览与注意事项",
-        "",
-        f"- 会话：`{meta['talkerName']}`（`{meta['talker']}`）",
-        f"- 筛选发言人：**{meta['senderLabel']}**" + (f"（`{meta['sender']}`）" if meta.get("sender") else "（未按人筛选，含群内全员）"),
-        f"- 时间范围：`{meta['start']}` ~ `{meta['end']}`",
-        f"- 生成时间：{meta['generatedAt']}",
-        f"- 消息总数：**{stats['totalMessages']}** 条；按日期分布：" + "，".join(f"{d}: {c}" for d, c in stats["byDate"].items()),
-        f"- 图片消息：**{stats['totalImages']}** 张；原图 {stats['imagesOriginal']}、高清 {stats['imagesHd']}、缩略图 {stats['imagesThumbnail']}、未找到/未导出 {stats['imagesMissing']}",
-        f"- 带引用消息 {stats['quoteCount']} 条，带合并转发 {stats['mergedForwardCount']} 条，链接卡片 {stats['linkCardCount']} 条",
-    ]
-    if stats.get("timestampClusters"):
-        lines.append("- **同秒密集入库提示**：以下时间点出现大量消息挤在同一秒（多为批量转发或多端同步的时间戳，而非逐条写作时间，图内原始日期/编号更值得参考）：")
-        for c in stats["timestampClusters"]:
-            lines.append(f"  - `{c['time']}`：{c['count']} 条，示例：{(' / '.join(c['samples'][:3]))[:120]}")
-
-    lines += [
-        "",
-        "> 说明：`消息卡片`/`引用回复`/`周边上下文` 中的引用内容与其他群友发言仅用于理解指代背景；本人的观点请只看非引用正文。缩略图分辨率有限，引用其中数字前请留意标注。",
-        "",
-        "---",
-        "",
-        "## 完整图文时间线",
-        "",
-    ]
-
-    cur_day = None
-    for idx, pub in enumerate(public_rows, 1):
-        if pub["date"] != cur_day:
-            cur_day = pub["date"]
-            lines += [f"## {cur_day}", ""]
-        tag = "图片" if pub["type"] == 3 else ("引用回复" if pub.get("quote") else ("卡片/转发" if pub["type"] == 49 else f"类型{pub['type']}"))
-        if pub["type"] == 1:
-            tag = "文字"
-        lines += [f"### [M{idx:03d}] {pub['time'][11:]} · {tag}", "", _render_message_body(pub), ""]
-        ctx = pub.get("context") or {}
-        before, after = ctx.get("before", []), ctx.get("after", [])
-        plain_len = len((pub.get("content") or "").strip()) if pub["type"] != 3 else 0
-        show_ctx = bool(before or after) and (context_all or (pub.get("quote") is None and plain_len <= context_threshold))
-        if show_ctx:
-            lines.append("<details><summary>周边群聊上下文（非本人发言，供理解上下文）</summary>")
-            lines.append("")
-            for b in before:
-                lines.append(f"- `{b['time']}` **{b['senderName']}**：{b['content'][:300]}")
-            lines.append(f"- **`{pub['time'][11:]}` 本人**：{_render_message_body(pub).splitlines()[0][:120] if pub['type'] != 3 else '[图片]'}")
-            for a in after:
-                lines.append(f"- `{a['time']}` **{a['senderName']}**：{a['content'][:300]}")
-            lines += ["", "</details>", ""]
-        lines += ["---", ""]
-
-    return "\n".join(lines)
-
-
-def collect_auto_links_and_files(public_rows: list[dict]) -> dict:
-    links, files, merged = [], [], []
-    for i, m in enumerate(public_rows, 1):
-        if m.get("url"):
-            links.append({"id": f"M{i:03d}", "time": m["time"], "title": m.get("content", ""), "url": m["url"]})
-        if m["type"] == 49 and m["subType"] == 6 and m.get("content"):
-            files.append({"id": f"M{i:03d}", "time": m["time"], "title": m["content"], "size": m.get("file_size")})
-        if m.get("items"):
-            merged.append({"id": f"M{i:03d}", "time": m["time"], "title": m.get("content", ""), "items": m["items"]})
-    return {"links": links, "files": files, "mergedForwards": merged}
-
-
-def render_report_without_llm(meta: dict, public_rows: list[dict], timeline_md: str, auto_lists: dict, summarize_cmd: str) -> str:
-    lines = [
-        f"# {meta['talkerName']} · {meta['senderLabel']} 汇总底稿",
-        "",
-        "> 本报告由 `wx-digest digest` 自动生成（纯本地确定性提取，未调用任何远程大模型）。",
-        "> 包含全部文字、解密图片、卡片链接、合并转发清单、引用和周边上下文。",
-        "",
-        "## 快速生成 AI 提炼摘要",
-        "",
-        "方式一（命令行直接调多模态大模型，自动逐批看图并合并）：",
-        "",
-        "```bash",
-        summarize_cmd,
-        "```",
-        "",
-        "方式二（把本目录交给支持看图的 AI 编程助手，如 Kimi Code / Claude Code / Codex）：",
-        "让它读取本文件或 `timeline.md`，逐张查看 `images/` 下的图片，并把最终摘要写入 `summary.md`。",
-        "",
-        "## 自动提取的链接、文件与合并转发",
-        "",
-    ]
-    if auto_lists["links"]:
-        lines.append("### 链接")
-        for x in auto_lists["links"]:
-            lines.append(f"- [{x['id']} · {x['time']}] [{x['title']}]({x['url']}) — {x['url']}")
-        lines.append("")
-    if auto_lists["files"]:
-        lines.append("### 文件卡片")
-        for x in auto_lists["files"]:
-            lines.append(f"- [{x['id']} · {x['time']}] {x['title']}")
-        lines.append("")
-    if auto_lists["mergedForwards"]:
-        lines.append("### 合并转发内容")
-        for x in auto_lists["mergedForwards"]:
-            lines.append(f"- [{x['id']} · {x['time']}] **{x['title']}**")
-            for it in x["items"]:
-                lines.append(f"  - {it}")
-        lines.append("")
-    if not any(auto_lists.values()):
-        lines += ["（本次范围内没有可解析的链接/文件/合并转发卡片）", ""]
-
-    body_start = timeline_md.find("## 数据概览与注意事项")
-    body = timeline_md[body_start:] if body_start >= 0 else timeline_md
-    lines += ["---", "", body]
-    return "\n".join(lines)
-
-
-def cmd_digest(args) -> dict:
-    paths = tk.default_paths(args.chatlog_home)
-    db_dir = tk.resolve_db_dir(args)
-    data_dir = args.data_dir or paths["data_dir"]
-    out_abs = os.path.abspath(args.out)
+def cmd_digest(global_options: GlobalOptions, opts: DigestOptions) -> dict:
+    db_dir = db_source.resolve_db_dir(
+        chatlog_home=global_options.chatlog_home,
+        data_dir=global_options.data_dir,
+        db_dir=global_options.db_dir,
+        db_key=global_options.db_key,
+        db_cache_dir=global_options.db_cache_dir,
+        on_progress=info,
+    )
+    data_dir = db_source.resolve_data_dir(
+        chatlog_home=global_options.chatlog_home,
+        data_dir=global_options.data_dir,
+    )
     if not os.path.isdir(db_dir):
-        tk.die(f"数据库目录不存在: {db_dir}（请用 --db-key 指定数据库密钥后自动解密，或用 --db-dir 指定已有镜像目录）")
+        die(f"数据库目录不存在: {db_dir}（请用 --db-key 指定数据库密钥后自动解密，或用 --db-dir 指定已有镜像目录）")
 
-    start_ts = tk.parse_time(args.start)
-    end_ts = tk.parse_time(args.end, is_end=True)
+    start_ts = messages.parse_time(opts.start)
+    end_ts = messages.parse_time(opts.end, is_end=True)
     if start_ts is None or end_ts is None or start_ts > end_ts:
-        tk.die(f"时间范围无效: start={args.start}, end={args.end}")
+        die(f"时间范围无效: start={opts.start}, end={opts.end}")
 
-    targets = resolve_targets(db_dir, args)
+    targets = resolve_targets(
+        db_dir,
+        talker_query=opts.talker,
+        sender_query=opts.sender,
+        first=opts.first,
+    )
     talker = targets["talker"]
-    context_span = max(0, int(getattr(args, "context_span", 3600)))
-    context_count = max(0, int(getattr(args, "context_count", 4)))
+    context_span = max(0, int(opts.context_span))
+    context_count = max(0, int(opts.context_count))
 
-    wide_rows = query_group_rows(db_dir, talker, start_ts - context_span, end_ts + context_span)
-    contacts = tk.load_contact_map(db_dir)
+    wide_rows = messages.query_messages(
+        db_dir,
+        talker,
+        start_ts=start_ts - context_span,
+        end_ts=end_ts + context_span,
+    )
+    contacts = messages.load_contact_map(db_dir)
 
     target_rows = []
     target_indices = []
@@ -435,21 +243,44 @@ def cmd_digest(args) -> dict:
             continue
         if targets["sender"] and r["sender"] != targets["sender"]:
             continue
-        if args.keyword and args.keyword.lower() not in r["content"].lower():
+        if opts.keyword and opts.keyword.lower() not in r["content"].lower():
             continue
         target_rows.append(r)
         target_indices.append(idx)
 
     image_rows = [r for r in target_rows if r["type"] == 3]
-    img_manifest = []
     if image_rows:
         if not data_dir or not os.path.isdir(data_dir):
-            tk.die(f"微信原始数据目录不存在: {data_dir}（图片解密需要，请用 --data-dir 指定；纯文字请去掉图片或修正路径）")
-        img_manifest = export_target_images(db_dir, data_dir, args.out, image_rows, args)
+            die(f"微信原始数据目录不存在: {data_dir}（图片解密需要，请用 --data-dir 指定；纯文字请去掉图片或修正路径）")
+        key = image_keys.resolve_image_keys(
+            data_dir,
+            aes_key=global_options.aes_key,
+            xor_key=global_options.xor_key,
+            wxid=global_options.wxid,
+            force_recompute=False,
+            verification_db_dir=db_dir,
+        )
+        items = image_store.export_for_digest(
+            db_dir,
+            data_dir,
+            opts.out,
+            image_rows,
+            key.aes,
+            key.xor,
+            allow_thumbs=opts.allow_thumbs,
+            keep_wxgf=opts.keep_wxgf,
+        )
+        by_key = {tuple(it.msg_key): it for it in items if it.msg_key is not None}
+        for row in image_rows:
+            it = by_key.get(tuple(row["_key"]))
+            if it:
+                row["imageFile"] = it.rel_file
+                row["imageQuality"] = it.quality
+                row["imageStatus"] = it.status
 
     public_rows = []
     for r, wide_idx in zip(target_rows, target_indices):
-        pub = clean_public_row(r, contacts)
+        pub = bundle.public_row(r, contacts)
         pub["context"] = collect_neighbors(wide_rows, wide_idx, contacts, targets["sender"], context_count, context_span)
         public_rows.append(pub)
 
@@ -477,66 +308,41 @@ def cmd_digest(args) -> dict:
             "quoteCount": sum(1 for m in public_rows if m.get("quote")),
             "mergedForwardCount": sum(1 for m in public_rows if m.get("items")),
             "linkCardCount": sum(1 for m in public_rows if m.get("url")),
-            "timestampClusters": find_timestamp_clusters(public_rows, getattr(args, "cluster_threshold", 8)),
+            "timestampClusters": find_timestamp_clusters(public_rows, opts.cluster_threshold),
         },
     }
 
-    os.makedirs(args.out, exist_ok=True)
-    Path(os.path.join(args.out, "manifest.json")).write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    Path(os.path.join(args.out, "messages.json")).write_text(json.dumps(public_rows, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    txt_lines = []
-    cur_day = None
-    for m in public_rows:
-        if m["date"] != cur_day:
-            cur_day = m["date"]
-            txt_lines.append(f"\n==================== {cur_day} ====================")
-        txt_lines.append(f"{m['time'][11:]} {m['senderName']}({m['sender']})")
-        if m["type"] == 3:
-            txt_lines.append(f"[图片 {QUALITY_LABELS.get(m.get('imageQuality'), 'missing')}] {m.get('imageFile') or '未导出'}")
-            if m.get("imageFile"):
-                txt_lines.append(os.path.join(out_abs, m["imageFile"]))
-        else:
-            txt_lines.append(_render_message_body(m))
-        txt_lines.append("")
-    Path(args.out, "messages.txt").write_text("\n".join(txt_lines).strip() + "\n", encoding="utf-8")
-
-    timeline_md = render_timeline_md(meta, public_rows, args.context_all, args.context_char_threshold)
-    Path(args.out, "timeline.md").write_text(timeline_md, encoding="utf-8")
-
-    auto_lists = collect_auto_links_and_files(public_rows)
-    Path(os.path.join(args.out, "extracted_lists.json")).write_text(json.dumps(auto_lists, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    summarize_cmd = f"python3 -m wx_digest summarize --dir \"{os.path.abspath(args.out)}\" --use-chatlog-llm"
-    report_md = render_report_without_llm(meta, public_rows, timeline_md, auto_lists, summarize_cmd)
-    Path(args.out, "report.md").write_text(report_md, encoding="utf-8")
+    summarize_cmd = f"python3 -m wx_digest summarize --dir \"{os.path.abspath(opts.out)}\" --use-chatlog-llm"
+    files = bundle.DigestBundle(opts.out).write(
+        meta=meta,
+        public_rows=public_rows,
+        context_all=opts.context_all,
+        context_char_threshold=opts.context_char_threshold,
+        summarize_cmd=summarize_cmd,
+    )
 
     summary = {
-        "outDir": os.path.abspath(args.out),
+        "outDir": os.path.abspath(opts.out),
         **{k: meta[k] for k in ("talker", "talkerName", "sender", "senderLabel", "start", "end")},
         "stats": meta["stats"],
-        "files": {
-            "report": os.path.join(os.path.abspath(args.out), "report.md"),
-            "timeline": os.path.join(os.path.abspath(args.out), "timeline.md"),
-            "messagesJson": os.path.join(os.path.abspath(args.out), "messages.json"),
-            "messagesTxt": os.path.join(os.path.abspath(args.out), "messages.txt"),
-        },
+        "files": files,
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))
 
-    if getattr(args, "summarize", False):
-        from . import llm
-
+    if opts.summarize:
         llm.summarize_digest(
-            args.out,
-            base_url=getattr(args, "llm_base_url", None),
-            api_key=getattr(args, "llm_api_key", None),
-            model=getattr(args, "llm_model", None),
-            api_format=getattr(args, "llm_api_format", "auto"),
-            use_chatlog_llm=getattr(args, "use_chatlog_llm", False),
-            chatlog_home=args.chatlog_home,
-            batch_messages=getattr(args, "batch_messages", 10),
-            batch_images=getattr(args, "batch_images", 8),
-            extra_prompt=getattr(args, "prompt", "") or "",
+            opts.out,
+            base_url=opts.llm_base_url,
+            api_key=opts.llm_api_key,
+            model=opts.llm_model,
+            api_format=opts.llm_api_format,
+            use_chatlog_llm=opts.use_chatlog_llm,
+            chatlog_home=global_options.chatlog_home,
+            batch_messages=opts.batch_messages,
+            batch_images=opts.batch_images,
+            max_height=opts.max_image_height,
+            max_bytes=int(opts.max_image_mb * 1024 * 1024),
+            extra_prompt=opts.prompt or "",
+            timeout=opts.timeout,
         )
     return summary

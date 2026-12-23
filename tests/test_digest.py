@@ -7,7 +7,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 import unittest
 
-from wx_digest import cli, toolkit as tk
+from wx_digest import cli, image_keys, messages
 from tests.fixtures import AES_KEY_HEX, ALICE_REMARK, ALICE_WXID, BASE_DAY, TALKER, FixtureEnv
 
 
@@ -15,14 +15,14 @@ class ParseTimeTests(unittest.TestCase):
     def test_keywords(self):
         today = dt.date.today()
         yest = today - dt.timedelta(days=1)
-        self.assertEqual(tk.parse_time("yesterday"), int(dt.datetime.combine(yest, dt.time(0, 0)).timestamp()))
-        self.assertEqual(tk.parse_time("昨天"), int(dt.datetime.combine(yest, dt.time(0, 0)).timestamp()))
+        self.assertEqual(messages.parse_time("yesterday"), int(dt.datetime.combine(yest, dt.time(0, 0)).timestamp()))
+        self.assertEqual(messages.parse_time("昨天"), int(dt.datetime.combine(yest, dt.time(0, 0)).timestamp()))
         self.assertEqual(
-            tk.parse_time("today 12:00"),
+            messages.parse_time("today 12:00"),
             int(dt.datetime.combine(today, dt.time(12, 0)).timestamp()),
         )
         self.assertEqual(
-            tk.parse_time("2026-12-22", is_end=True),
+            messages.parse_time("2026-12-22", is_end=True),
             int(dt.datetime(2026, 12, 22, 23, 59, 59).timestamp()),
         )
 
@@ -163,10 +163,14 @@ class DigestEndToEndTests(unittest.TestCase):
         self.assertIsNone(json.loads(Path(out_dir, "manifest.json").read_text(encoding="utf-8"))["sender"])
 
     def test_key_cache_written_with_0600_and_not_in_chatlog_home(self):
-        tk.save_cached_key(os.path.join(self.tmp.name, "fake_chatlog_home"), "acc1", {"xor_key": 31})
-        p = tk.cache_key_file()
+        key = image_keys.ImageKey(aes=bytes(range(16)), xor=31, aes_text="0123456789abcdef")
+        image_keys.save_cached_key("acc1", key)
+        p = image_keys.cache_key_file()
         self.assertTrue(p.startswith(self.env.cache_dir))
         self.assertEqual(oct(os.stat(p).st_mode & 0o777), "0o600")
+        loaded = image_keys.load_cached_key("acc1")
+        self.assertEqual(loaded.aes, bytes(range(16)))
+        self.assertEqual(loaded.xor, 31)
 
 
 if __name__ == "__main__":

@@ -14,10 +14,9 @@ import stat
 import struct
 import tempfile
 import unittest
-from types import SimpleNamespace
 from unittest import mock
 
-from wx_digest import cli, db_crypto, toolkit as tk
+from wx_digest import cli, db_crypto, db_source
 
 TEST_KEY = bytes.fromhex("00112233445566778899aabbccddeefffedcba98765432100123456789abcdef")
 WRONG_KEY = bytes(range(32))
@@ -364,7 +363,7 @@ class DbCryptoTests(unittest.TestCase):
 
         mirror = os.path.join(self.root, "mirror")
         prog = []
-        m1 = db_crypto.ensure_db_mirror(raw, mirror, TEST_KEY, needed_only=True, on_progress=prog.append)
+        m1 = db_source.ensure_db_mirror(raw, mirror, TEST_KEY, needed_only=True, on_progress=prog.append)
         self.assertEqual(m1, mirror)
         self.assertEqual(stat.S_IMODE(os.stat(mirror).st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(mirror, "contact")).st_mode), 0o700)
@@ -374,7 +373,7 @@ class DbCryptoTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(mirror, "sns", "sns.db")))
 
         with mock.patch.object(db_crypto, "decrypt_db_file", wraps=db_crypto.decrypt_db_file) as spy:
-            db_crypto.ensure_db_mirror(raw, mirror, TEST_KEY, needed_only=True)
+            db_source.ensure_db_mirror(raw, mirror, TEST_KEY, needed_only=True)
             self.assertEqual(spy.call_count, 0)
 
         time_ns = os.stat(m_path).st_mtime_ns
@@ -384,7 +383,7 @@ class DbCryptoTests(unittest.TestCase):
         write_enc("message/message_0.db", msg_plain2)
         os.utime(m_path, ns=(time_ns + 2_000_000_000, time_ns + 2_000_000_000))
         with mock.patch.object(db_crypto, "decrypt_db_file", wraps=db_crypto.decrypt_db_file) as spy:
-            db_crypto.ensure_db_mirror(raw, mirror, TEST_KEY, needed_only=True)
+            db_source.ensure_db_mirror(raw, mirror, TEST_KEY, needed_only=True)
             self.assertEqual(spy.call_count, 1)
         self.assertEqual(query_all(os.path.join(mirror, "message", "message_0.db"), "SELECT v FROM t"), [("m0_updated",)])
 
@@ -410,36 +409,86 @@ class DbCryptoTests(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("WX_DIGEST_DB_KEY", None)
-            args = SimpleNamespace(
-                db_dir=None,
+            resolved = db_source.resolve_db_dir(
+                chatlog_home=chatlog_home,
                 data_dir=acct,
+                db_dir=None,
                 db_key=None,
                 db_cache_dir=os.path.join(self.root, "mirror_a"),
-                chatlog_home=chatlog_home,
             )
-            resolved = tk.resolve_db_dir(args)
             self.assertEqual(query_all(os.path.join(resolved, "contact", "contact.db"), "SELECT username FROM contact"), [("u1",)])
 
-            wrong_args = SimpleNamespace(**{**vars(args), "db_key": WRONG_KEY.hex(), "db_cache_dir": os.path.join(self.root, "mirror_wrong")})
             with self.assertRaisesRegex(db_crypto.DbCryptoError, "HMAC"):
-                tk.resolve_db_dir(wrong_args)
+                db_source.resolve_db_dir(
+                    chatlog_home=chatlog_home,
+                    data_dir=acct,
+                    db_dir=None,
+                    db_key=WRONG_KEY.hex(),
+                    db_cache_dir=os.path.join(self.root, "mirror_wrong"),
+                )
             self.assertFalse(os.path.exists(os.path.join(os.path.join(self.root, "mirror_wrong"), "contact", "contact.db")))
 
         plain_mirror = os.path.join(self.root, "plain_mirror")
         os.makedirs(os.path.join(plain_mirror, "contact"))
         shutil.copyfile(os.path.join(self.root, "p.db"), os.path.join(plain_mirror, "contact", "contact.db"))
-        passthrough_args = SimpleNamespace(db_dir=plain_mirror, data_dir=acct, chatlog_home=chatlog_home)
-        self.assertEqual(tk.resolve_db_dir(passthrough_args), plain_mirror)
+        self.assertEqual(
+            db_source.resolve_db_dir(
+                chatlog_home=chatlog_home,
+                data_dir=acct,
+                db_dir=plain_mirror,
+                db_key=None,
+                db_cache_dir=None,
+            ),
+            plain_mirror,
+        )
 
         empty_chatlog_home = os.path.join(self.root, "no_key_home")
         os.makedirs(empty_chatlog_home)
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("WX_DIGEST_DB_KEY", None)
-            no_key_args = SimpleNamespace(
-                db_dir=None, data_dir=acct, db_key=None, db_cache_dir=os.path.join(self.root, "mk2"), chatlog_home=empty_chatlog_home
-            )
             with self.assertRaisesRegex(db_crypto.DbCryptoError, "WX_DIGEST_DB_KEY"):
-                tk.resolve_db_dir(no_key_args)
+                db_source.resolve_db_dir(
+                    chatlog_home=empty_chatlog_home,
+                    data_dir=acct,
+                    db_dir=None,
+                    db_key=None,
+                    db_cache_dir=os.path.join(self.root, "mk2"),
+                )
+
+    def test_verification_dir_missing_key_falls_back_but_wrong_explicit_key_raises(self):
+        acct = os.path.join(self.root, "verify_acct")
+        raw = os.path.join(acct, "db_storage")
+        os.makedirs(os.path.join(raw, "contact"), exist_ok=True)
+        plain = make_sqlite_db(os.path.join(self.root, "v.db"), ["CREATE TABLE contact (username)"])
+        with open(os.path.join(raw, "contact", "contact.db"), "wb") as f:
+            f.write(encrypt_db_ref(plain))
+        chatlog_home = os.path.join(self.root, "verify_home")
+        os.makedirs(chatlog_home)
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("WX_DIGEST_DB_KEY", None)
+            with self.assertRaises(db_source.DbKeyMissingError):
+                db_source.resolve_db_key(chatlog_home=chatlog_home, db_key=None)
+            with self.assertRaises(db_source.DbKeyRejectedError):
+                db_source.resolve_db_key(chatlog_home=chatlog_home, db_key="not-a-key")
+
+            fallback = db_source.resolve_verification_db_dir(
+                chatlog_home=chatlog_home,
+                data_dir=acct,
+                db_dir=None,
+                db_key=None,
+                db_cache_dir=os.path.join(self.root, "verify_mirror_missing"),
+            )
+            self.assertEqual(fallback, os.path.join(chatlog_home, "data", "db_storage"))
+
+            with self.assertRaisesRegex(db_source.DbKeyRejectedError, "HMAC"):
+                db_source.resolve_verification_db_dir(
+                    chatlog_home=chatlog_home,
+                    data_dir=acct,
+                    db_dir=None,
+                    db_key=WRONG_KEY.hex(),
+                    db_cache_dir=os.path.join(self.root, "verify_mirror_wrong"),
+                )
 
     def test_cli_decrypt_db_file_and_directory(self):
         raw = os.path.join(self.root, "cli_db_storage")

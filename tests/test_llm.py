@@ -166,6 +166,52 @@ class LLMTests(unittest.TestCase):
             llm.resolve_llm_config(base_url="https://api.openai.com/v1", api_key=None, model="m", use_chatlog_llm=False)
         self.assertIn("缺少大模型配置", str(ctx.exception))
 
+    def test_context_threshold_comes_from_manifest_for_llm_prompt(self):
+        meta_path = os.path.join(self.out_dir, "manifest.json")
+        meta = json.loads(Path(meta_path).read_text(encoding="utf-8"))
+        meta["contextCharThreshold"] = 1  # "短评" is 2 chars, so context must be omitted
+        meta["contextAll"] = False
+        Path(meta_path).write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        with redirect_stdout(io.StringIO()):
+            llm.summarize_digest(
+                self.out_dir,
+                base_url=f"http://127.0.0.1:{self.port}/v1",
+                api_key=SECRET_KEY,
+                model="mock-vision",
+                api_format="openai",
+            )
+        first = self.server.requests[0]
+        prompt_text = json.dumps(first["json"], ensure_ascii=False)
+        self.assertNotIn("周边群友发言", prompt_text)
+
+        self.server.requests.clear()
+        meta["contextCharThreshold"] = 30
+        Path(meta_path).write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        with redirect_stdout(io.StringIO()):
+            llm.summarize_digest(
+                self.out_dir,
+                base_url=f"http://127.0.0.1:{self.port}/v1",
+                api_key=SECRET_KEY,
+                model="mock-vision",
+                api_format="openai",
+            )
+        prompt_text = json.dumps(self.server.requests[0]["json"], ensure_ascii=False)
+        self.assertIn("周边群友发言", prompt_text)
+
+    def test_shared_context_visibility_rule_for_quotes(self):
+        from wx_digest import bundle
+
+        row = {
+            "type": 1,
+            "content": "对",
+            "quote": {"sender": "小鲍", "content": "原文"},
+            "context": {"before": [{"time": "07:59", "senderName": "小鲍", "content": "背景"}], "after": []},
+        }
+        self.assertFalse(bundle.should_include_context(row, context_all=False, context_char_threshold=30))
+        self.assertTrue(bundle.should_include_context(row, context_all=True, context_char_threshold=30))
+        row["quote"] = None
+        self.assertTrue(bundle.should_include_context(row, context_all=False, context_char_threshold=30))
+
     @unittest.skipUnless(HAS_PIL, "Pillow not installed")
     def test_tall_image_splitting(self):
         from PIL import Image

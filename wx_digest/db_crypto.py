@@ -1,4 +1,4 @@
-"""SQLCipher 4（微信 4.x / WCDB）数据库快照解密与本地增量镜像。
+"""SQLCipher 4（微信 4.x / WCDB）页解密、WAL 回放与单库原子解密。
 
 算法参数与 WAL 回放规则移植自 WeFlow `crates/weflow-native/src/sqlcipher.rs`（Unlicense / 公共领域）：
 - 页大小 4096，每页保留区 80 字节（16 字节 IV + 64 字节 HMAC-SHA512）
@@ -12,12 +12,9 @@
 from __future__ import annotations
 
 import array
-import fcntl
 import hashlib
 import hmac
-import json
 import os
-import re
 import sqlite3
 import struct
 import sys
@@ -37,9 +34,6 @@ WAL_MAGIC_LE = 0x377F0682
 WAL_MAGIC_BE = 0x377F0683
 WAL_HEADER_SIZE = 32
 WAL_FRAME_HEADER = 24
-
-_MANIFEST_NAME = ".manifest.json"
-_MANIFEST_VERSION = 1
 
 
 class DbCryptoError(RuntimeError):
@@ -404,151 +398,3 @@ def decrypt_db_file(
         return {"path": dst_abs, "pages": total_pages, "wal_frames": overlay.frames, "plain_passthrough": False}
 
     raise DbCryptoError(f"数据库在解密期间持续变动（checkpoint），多次重试未得到稳定快照: {src_abs}")
-
-
-def needed_mirror_relpath(relpath: str) -> bool:
-    norm = relpath.replace(os.sep, "/")
-    if norm in ("contact/contact.db", "session/session.db", "hardlink/hardlink.db", "message/message_resource.db"):
-        return True
-    return re.fullmatch(r"message/message_\d+\.db", norm) is not None
-
-
-def _file_sig(raw_path: str) -> list[int] | None:
-    try:
-        st = os.stat(raw_path)
-    except OSError:
-        return None
-    sig = [int(st.st_size), int(st.st_mtime_ns)]
-    try:
-        wst = os.stat(raw_path + "-wal")
-        sig.extend([int(wst.st_size), int(wst.st_mtime_ns)])
-    except OSError:
-        sig.extend([None, None])
-    return sig
-
-
-def _list_db_files(raw_db_dir: str, needed_only: bool) -> list[str]:
-    out = []
-    for root, dirs, files in os.walk(raw_db_dir):
-        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
-        for f in sorted(files):
-            if not f.endswith(".db") or f.startswith("."):
-                continue
-            full = os.path.join(root, f)
-            rel = os.path.relpath(full, raw_db_dir)
-            if not needed_only or needed_mirror_relpath(rel):
-                out.append(rel)
-    return sorted(out)
-
-
-def ensure_db_mirror(
-    raw_db_dir: str,
-    mirror_dir: str,
-    raw_key: bytes,
-    needed_only: bool = True,
-    on_progress=None,
-) -> str:
-    """把加密 `db_storage` 中 wx-digest 需要的子集解密/同步到本地明文镜像目录，返回镜像路径。
-
-    按源 `.db` 与 `-wal` 的 `(size, mtime_ns)` 及密钥指纹做增量复用；全程持有 `.lock` 文件锁，
-    manifest 原子更新。源目录保持只读。
-    """
-    raw_abs = os.path.realpath(os.path.abspath(raw_db_dir))
-    mirror_abs = os.path.abspath(mirror_dir)
-    if not os.path.isdir(raw_abs):
-        raise DbCryptoError(f"原始数据库目录不存在: {raw_abs}")
-    if os.path.realpath(mirror_abs) == raw_abs:
-        return raw_abs
-    os.makedirs(mirror_abs, mode=0o700, exist_ok=True)
-    os.chmod(mirror_abs, 0o700)
-
-    lock_fd = os.open(os.path.join(mirror_abs, ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        manifest_path = os.path.join(mirror_abs, _MANIFEST_NAME)
-        old_manifest = {}
-        if os.path.isfile(manifest_path):
-            try:
-                with open(manifest_path, encoding="utf-8") as f:
-                    loaded = json.load(f)
-                if isinstance(loaded, dict):
-                    old_manifest = loaded
-            except (OSError, ValueError):
-                old_manifest = {}
-
-        key_fp = hashlib.sha256(raw_key).hexdigest()
-        reusable_old = (
-            old_manifest.get("version") == _MANIFEST_VERSION
-            and old_manifest.get("source_dir") == raw_abs
-            and old_manifest.get("key_fp") == key_fp
-            and isinstance(old_manifest.get("files"), dict)
-        )
-        old_files = old_manifest["files"] if reusable_old else {}
-
-        rels = _list_db_files(raw_abs, needed_only=needed_only)
-        new_files: dict[str, list] = {}
-        decrypted_count = 0
-        reused_count = 0
-
-        for rel in rels:
-            src_path = os.path.join(raw_abs, rel)
-            dst_path = os.path.join(mirror_abs, rel)
-            sig = _file_sig(src_path)
-            if sig is None:
-                continue
-            old_sig = old_files.get(rel)
-            reusable = (
-                old_sig is not None
-                and list(old_sig) == sig
-                and os.path.isfile(dst_path)
-                and is_plain_sqlite(dst_path)
-            )
-            if reusable:
-                reused_count += 1
-            else:
-                parent = os.path.dirname(dst_path)
-                os.makedirs(parent, mode=0o700, exist_ok=True)
-                os.chmod(parent, 0o700)
-                if on_progress:
-                    on_progress(f"解密数据库 {rel} -> 本地镜像")
-                decrypt_db_file(src_path, dst_path, raw_key)
-                decrypted_count += 1
-            new_files[rel] = sig
-
-        for old_rel in set(old_files) - set(new_files):
-            stale = os.path.join(mirror_abs, old_rel)
-            if os.path.isfile(stale):
-                try:
-                    os.remove(stale)
-                except OSError:
-                    pass
-        for root, dirs, _ in os.walk(mirror_abs, topdown=False):
-            for d in dirs:
-                full = os.path.join(root, d)
-                try:
-                    if not os.listdir(full):
-                        os.rmdir(full)
-                except OSError:
-                    pass
-
-        manifest = {
-            "version": _MANIFEST_VERSION,
-            "source_dir": raw_abs,
-            "key_fp": key_fp,
-            "files": new_files,
-        }
-        mtmp = f"{manifest_path}.tmp-{os.getpid()}"
-        with open(mtmp, "w", encoding="utf-8") as mf:
-            json.dump(manifest, mf, ensure_ascii=False, indent=2)
-        os.chmod(mtmp, 0o600)
-        os.replace(mtmp, manifest_path)
-
-        if on_progress and (decrypted_count or reused_count):
-            on_progress(f"数据库镜像就绪：新解密 {decrypted_count} 个，复用缓存 {reused_count} 个（{mirror_abs}）")
-        return mirror_abs
-    finally:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        os.close(lock_fd)
