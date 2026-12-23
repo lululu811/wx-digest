@@ -34,6 +34,11 @@ import tempfile
 import time
 from collections import defaultdict
 
+try:
+    from . import db_crypto
+except ImportError:
+    import db_crypto
+
 V4_FORMAT1_MAGIC = b"\x07\x08\x56\x31"
 V4_FORMAT2_MAGIC = b"\x07\x08\x56\x32"
 V4_FORMAT1_FIXED_KEY = b"cfcd208495d565ef"
@@ -134,6 +139,86 @@ def default_paths(chatlog_home: str) -> dict:
         subdirs.sort(key=lambda s: os.path.getmtime(s), reverse=True)
         data_dir = subdirs[0] if subdirs else ""
     return {"data_dir": data_dir, "db_dir": db_dir, "chatlog_home": chatlog_home, "cfg": cfg}
+
+
+def resolve_db_key(args) -> bytes:
+    explicit = getattr(args, "db_key", None)
+    if explicit:
+        return db_crypto.parse_db_key(explicit)
+    env_key = os.environ.get("WX_DIGEST_DB_KEY")
+    if env_key:
+        return db_crypto.parse_db_key(env_key)
+    chatlog_home = getattr(args, "chatlog_home", None) or os.path.expanduser("~/.chatlog")
+    data_key = default_paths(chatlog_home)["cfg"].get("data_key")
+    if isinstance(data_key, str) and data_key.strip():
+        try:
+            return db_crypto.parse_db_key(data_key)
+        except db_crypto.DbCryptoError:
+            pass
+    raise db_crypto.DbCryptoError(
+        "未找到数据库密钥：请用 --db-key <64位hex> 或环境变量 WX_DIGEST_DB_KEY 指定；"
+        "本机 ~/.chatlog/chatlog-server.json 中存在 data_key 时也会自动只读复用"
+    )
+
+
+def default_db_mirror_dir(args, raw_db_dir: str) -> str:
+    custom = getattr(args, "db_cache_dir", None) or os.environ.get("WX_DIGEST_DB_CACHE_DIR")
+    if custom:
+        return os.path.abspath(os.path.expanduser(custom))
+    base = os.environ.get("WX_DIGEST_CACHE_DIR")
+    if base:
+        root = os.path.join(os.path.abspath(os.path.expanduser(base)), "db_mirror")
+    else:
+        xdg = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+        root = os.path.join(xdg, "wx-digest", "db_mirror")
+    raw_real = os.path.realpath(raw_db_dir)
+    acct = os.path.basename(os.path.dirname(raw_real)) or "account"
+    digest = hashlib.sha256(raw_real.encode("utf-8")).hexdigest()[:12]
+    return os.path.join(root, f"{acct}-{digest}")
+
+
+def _is_plain_mirror(db_dir: str | None) -> bool:
+    if not db_dir:
+        return False
+    cdb = os.path.join(db_dir, "contact", "contact.db")
+    return os.path.isfile(cdb) and db_crypto.is_plain_sqlite(cdb)
+
+
+def resolve_db_dir(args) -> str:
+    chatlog_home = getattr(args, "chatlog_home", None) or os.path.expanduser("~/.chatlog")
+    paths = default_paths(chatlog_home)
+    explicit_db_dir = getattr(args, "db_dir", None)
+    if explicit_db_dir and _is_plain_mirror(explicit_db_dir):
+        return explicit_db_dir
+
+    if explicit_db_dir:
+        raw_db_dir = explicit_db_dir
+    else:
+        data_dir = getattr(args, "data_dir", None) or paths["data_dir"]
+        raw_db_dir = os.path.join(data_dir, "db_storage") if data_dir else ""
+
+    has_encrypted_db = bool(
+        raw_db_dir
+        and os.path.isdir(raw_db_dir)
+        and os.path.isfile(os.path.join(raw_db_dir, "contact", "contact.db"))
+    )
+    if has_encrypted_db:
+        try:
+            raw_key = resolve_db_key(args)
+        except db_crypto.DbCryptoError:
+            has_explicit_key = bool(getattr(args, "db_key", None) or os.environ.get("WX_DIGEST_DB_KEY"))
+            if not explicit_db_dir and not has_explicit_key and _is_plain_mirror(paths["db_dir"]):
+                info("未找到数据库密钥，回退使用 chatlog 已解密镜像")
+                return paths["db_dir"]
+            raise
+        mirror_dir = default_db_mirror_dir(args, raw_db_dir)
+        return db_crypto.ensure_db_mirror(
+            raw_db_dir, mirror_dir, raw_key, needed_only=True, on_progress=info
+        )
+
+    if explicit_db_dir and not os.path.isdir(explicit_db_dir):
+        raise db_crypto.DbCryptoError(f"--db-dir 指定的数据库目录不存在: {explicit_db_dir}")
+    return explicit_db_dir or paths["db_dir"]
 
 
 def parse_time(s: str | None, is_end: bool = False) -> int | None:
@@ -838,7 +923,10 @@ def get_image_keys(args, force_recompute: bool = False) -> dict:
         }
     paths = default_paths(args.chatlog_home)
     data_dir = args.data_dir or paths["data_dir"]
-    db_dir = args.db_dir or paths["db_dir"]
+    try:
+        db_dir = resolve_db_dir(args)
+    except db_crypto.DbCryptoError:
+        db_dir = args.db_dir or paths["db_dir"]
     if not data_dir or not os.path.isdir(data_dir):
         die("未找到微信账号数据目录（xwechat_files/...），请用 --data-dir 指定")
     account_key = os.path.basename(data_dir.rstrip("/"))
@@ -938,7 +1026,7 @@ def finish_wxgf_batch(raw_wxgf_paths: list[str], final_map: dict[str, str], out_
 
 
 def cmd_search(args):
-    db_dir = args.db_dir or default_paths(args.chatlog_home)["db_dir"]
+    db_dir = resolve_db_dir(args)
     ql = args.keyword.lower()
     contacts = load_contact_map(db_dir)
     rooms = list_chatrooms(db_dir)
@@ -957,7 +1045,7 @@ def cmd_search(args):
 
 
 def cmd_rooms(args):
-    db_dir = args.db_dir or default_paths(args.chatlog_home)["db_dir"]
+    db_dir = resolve_db_dir(args)
     rooms = list_chatrooms(db_dir)
     kw = (args.keyword or "").lower()
     rows = [m for m in rooms.values() if not kw or kw in m["username"].lower() or kw in m["display"].lower() or kw in m["nick"].lower()]
@@ -1033,7 +1121,7 @@ def query_chat_rows(db_dir: str, talker: str, sender_wxid: str | None, start_ts:
 
 def cmd_export_chat(args):
     paths = default_paths(args.chatlog_home)
-    db_dir = args.db_dir or paths["db_dir"]
+    db_dir = resolve_db_dir(args)
     contacts = load_contact_map(db_dir)
     rooms = list_chatrooms(db_dir)
 
@@ -1246,7 +1334,7 @@ def locate_dat_for_message(rcon, disk_by_size: dict, svr_id: int, ct: int):
 
 def cmd_export_images(args):
     paths = default_paths(args.chatlog_home)
-    db_dir = args.db_dir or paths["db_dir"]
+    db_dir = resolve_db_dir(args)
     data_dir = args.data_dir or paths["data_dir"]
     contacts = load_contact_map(db_dir)
     rooms = list_chatrooms(db_dir)
@@ -1354,9 +1442,6 @@ def cmd_export_images(args):
 
 
 def cmd_decrypt_dat(args):
-    paths = default_paths(args.chatlog_home)
-    db_dir = args.db_dir or paths["db_dir"]
-    data_dir = args.data_dir or paths["data_dir"]
     rec = get_image_keys(args, force_recompute=False)
     aes_key = bytes.fromhex(rec["aes_key_bytes_hex"])
     xor_key = int(rec["xor_key"])
@@ -1395,6 +1480,61 @@ def cmd_decrypt_dat(args):
     print(json.dumps({"total": len(files), "ok": ok, "failed": fail, "out_dir": os.path.abspath(args.out)}, ensure_ascii=False, indent=2))
 
 
+def cmd_decrypt_db(args):
+    raw_key = resolve_db_key(args)
+    src = os.path.abspath(os.path.expanduser(args.input))
+    out = os.path.abspath(os.path.expanduser(args.out))
+    if not os.path.exists(src):
+        raise db_crypto.DbCryptoError(f"输入路径不存在: {src}")
+    wal_arg = getattr(args, "wal", None)
+    if wal_arg and not os.path.isfile(wal_arg):
+        raise db_crypto.DbCryptoError(f"--wal 指定的 WAL 文件不存在: {wal_arg}")
+
+    if os.path.isfile(src):
+        dst = os.path.join(out, os.path.basename(src)) if os.path.isdir(out) else out
+        r = db_crypto.decrypt_db_file(src, dst, raw_key, wal_src=wal_arg)
+        print(json.dumps({"mode": "file", "files": 1, "detail": r}, ensure_ascii=False, indent=2))
+        return
+
+    if wal_arg:
+        raise db_crypto.DbCryptoError("--wal 仅用于单文件解密模式，目录模式会自动查找各库的 -wal")
+
+    out_root = out
+    os.makedirs(out_root, mode=0o700, exist_ok=True)
+    os.chmod(out_root, 0o700)
+    rels = []
+    for root, dirs, files in os.walk(src):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        for f in sorted(files):
+            if f.endswith(".db") and not f.startswith("."):
+                rels.append(os.path.relpath(os.path.join(root, f), src))
+    rels.sort()
+    if not rels:
+        raise db_crypto.DbCryptoError(f"目录下未找到 .db 数据库文件: {src}")
+
+    total_pages = 0
+    plain_count = 0
+    out_real = os.path.realpath(out_root)
+    for rel in rels:
+        dst_path = os.path.join(out_root, rel)
+        parent = os.path.dirname(dst_path)
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        if os.path.realpath(parent) != out_real:
+            os.chmod(parent, 0o700)
+        info(f"解密数据库 {rel}")
+        r = db_crypto.decrypt_db_file(os.path.join(src, rel), dst_path, raw_key)
+        total_pages += r["pages"]
+        if r["plain_passthrough"]:
+            plain_count += 1
+    print(json.dumps({
+        "mode": "directory",
+        "out_dir": out_root,
+        "files": len(rels),
+        "plain_passthrough_files": plain_count,
+        "total_pages": total_pages,
+    }, ensure_ascii=False, indent=2))
+
+
 def build_parser():
     p = argparse.ArgumentParser(
         description="macOS 微信 4.x 聊天记录导出与图片密钥/图片解密工具箱（本地只读操作）",
@@ -1402,7 +1542,9 @@ def build_parser():
     )
     p.add_argument("--chatlog-home", default=os.path.expanduser("~/.chatlog"), help="chatlog 配置目录")
     p.add_argument("--data-dir", default=None, help="微信账号数据目录（.../xwechat_files/xxx），默认从 chatlog-server.json 读取")
-    p.add_argument("--db-dir", default=None, help="chatlog 已解密的 SQLite 目录（含 contact/message/hardlink），默认读 chatlog work_dir")
+    p.add_argument("--db-dir", default=None, help="SQLite 目录：可以是已解密明文镜像，也可以是加密的 db_storage；默认自动从 data_dir/db_storage 解密到本地缓存")
+    p.add_argument("--db-key", default=None, help="数据库密钥（64 位 hex，对应 chatlog data_key；也可用环境变量 WX_DIGEST_DB_KEY）")
+    p.add_argument("--db-cache-dir", default=None, help="数据库解密镜像缓存目录（默认 ~/.cache/wx-digest/db_mirror/<账号>-<hash>）")
     p.add_argument("--wxid", default=None, help="指定计算密钥用的 wxid（一般无需指定，脚本会自动生成候选）")
     p.add_argument("--aes-key", default=None, help="高级：手动指定图片 AES 密钥（16 字符字符串或 32 位 hex），跳过自动推导")
     p.add_argument("--xor-key", default=None, help="高级：手动指定图片尾段 XOR 字节（如 0x18 或 24），默认 0x18")
@@ -1454,6 +1596,12 @@ def build_parser():
     d.add_argument("--include-thumbs", action="store_true", help="目录扫描时也包含 _t.dat 缩略图")
     d.add_argument("--keep-wxgf", action="store_true", help="保留 wxgf 中间文件")
     d.set_defaults(func=cmd_decrypt_dat)
+
+    db = sub.add_parser("decrypt-db", help="把加密的 SQLCipher 4 数据库（含已提交 WAL）解密为明文 SQLite 文件")
+    db.add_argument("input", help="单个 .db 文件路径，或包含 .db 的目录（如 db_storage）")
+    db.add_argument("--out", required=True, help="输出文件路径（单文件模式）或输出目录（目录模式）")
+    db.add_argument("--wal", default=None, help="可选：显式指定 -wal 路径（默认自动读取 <input>-wal，仅单文件模式）")
+    db.set_defaults(func=cmd_decrypt_db)
     return p
 
 

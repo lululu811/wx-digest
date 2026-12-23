@@ -34,7 +34,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"wx-digest {__version__}")
     p.add_argument("--chatlog-home", default=os.path.expanduser("~/.chatlog"), help="chatlog 配置目录（用于自动发现 work_dir 与 data_dir，只读）")
     p.add_argument("--data-dir", default=None, help="微信账号原始数据目录（.../xwechat_files/xxx），默认从 chatlog-server.json 读取")
-    p.add_argument("--db-dir", default=None, help="chatlog 已解密的 SQLite 目录（含 contact/message 等），默认读 chatlog work_dir/db_storage")
+    p.add_argument("--db-dir", default=None, help="SQLite 目录：可传已解密明文镜像，也可直接传微信加密的 db_storage；默认自动从 data_dir/db_storage 解密到本地镜像缓存")
+    p.add_argument("--db-key", default=None, help="数据库密钥（64 位 hex，对应 chatlog 的 data_key；也可用环境变量 WX_DIGEST_DB_KEY，或自动读取 chatlog-server.json 的 data_key）")
+    p.add_argument("--db-cache-dir", default=None, help="数据库解密镜像缓存目录（默认 ~/.cache/wx-digest/db_mirror/<账号>-<hash>，权限 0700）")
     p.add_argument("--wxid", default=None, help="计算图片密钥用的 wxid（一般无需指定，脚本自动推导候选）")
     p.add_argument("--aes-key", default=None, help="高级：手动指定图片 AES 密钥（16 字符或 32 位 hex），跳过自动推导")
     p.add_argument("--xor-key", default=None, help="高级：手动指定图片尾段 XOR 字节（如 0x18 或 24），默认 0x18")
@@ -110,6 +112,12 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--include-thumbs", action="store_true")
     d.add_argument("--keep-wxgf", action="store_true")
     d.set_defaults(func=tk.cmd_decrypt_dat)
+
+    db = sub.add_parser("decrypt-db", help="把加密的 SQLCipher 4 数据库（含已提交 WAL）解密为明文 SQLite 文件", formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    db.add_argument("input", help="单个 .db 文件路径，或包含 .db 的目录（如微信原始 db_storage）")
+    db.add_argument("--out", required=True, help="输出文件路径（单文件模式）或输出目录（目录模式）")
+    db.add_argument("--wal", default=None, help="可选：显式指定 -wal 路径（默认自动读取 <input>-wal，仅单文件模式）")
+    db.set_defaults(func=tk.cmd_decrypt_db)
 
     return p
 

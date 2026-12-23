@@ -409,11 +409,11 @@ def render_report_without_llm(meta: dict, public_rows: list[dict], timeline_md: 
 
 def cmd_digest(args) -> dict:
     paths = tk.default_paths(args.chatlog_home)
-    db_dir = args.db_dir or paths["db_dir"]
+    db_dir = tk.resolve_db_dir(args)
     data_dir = args.data_dir or paths["data_dir"]
     out_abs = os.path.abspath(args.out)
     if not os.path.isdir(db_dir):
-        tk.die(f"解密数据库目录不存在: {db_dir}（请先用 chatlog 解密数据库，或用 --db-dir 指定）")
+        tk.die(f"数据库目录不存在: {db_dir}（请用 --db-key 指定数据库密钥后自动解密，或用 --db-dir 指定已有镜像目录）")
 
     start_ts = tk.parse_time(args.start)
     end_ts = tk.parse_time(args.end, is_end=True)

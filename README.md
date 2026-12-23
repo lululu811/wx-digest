@@ -28,13 +28,17 @@ macOS 微信 4.x 本地聊天「按人图文提取 + 汇总」独立工具箱。
 
 ## 二、前置条件与依赖
 
-1. **已解密的微信 SQLite 镜像目录**（包含 `contact/contact.db`、`message/message_*.db`、`message/message_resource.db`）。
-   - 本工具直接以只读方式（`mode=ro` + `PRAGMA query_only=ON`）读取这些解密后的 SQLite 文件。
-   - 如果本机已在运行 **chatlog**（开启 `auto_decrypt`），它的 `work_dir/db_storage` 就是现成的解密镜像，本工具会默认从 `~/.chatlog/chatlog-server.json` 自动发现路径（只读该配置文件，不修改它，除非你在 `keygen` 时显式加 `--write-chatlog-config`）。SQLCipher 数据库本身的解密由 chatlog 负责，本工具不重复实现数据库密钥提取。
-   - 也可以用 `--db-dir` 和 `--data-dir` 显式指定任意解密镜像目录与微信原始目录（`.../xwechat_files/<账号目录>`，含 `msg/attach`）。
+1. **微信原始加密数据库 + 数据库密钥（自带 SQLCipher 4 解密，不依赖 chatlog 后台解密）**：
+   - 工具内置 SQLCipher 4 按页解密（PBKDF2-HMAC-SHA512 256,000 轮 + AES-256-CBC + HMAC-SHA512 校验）与 **WAL 已提交事务回放**，直接从微信原始 `<data_dir>/db_storage` 读取（源库保持只读），把所需子集（`contact.db`、`session.db`、`hardlink.db`、`message_resource.db`、`message_<数字>.db`）解密到本地明文镜像缓存。
+   - **数据库密钥来源（按优先级）**：全局参数 `--db-key <64位hex>` → 环境变量 `WX_DIGEST_DB_KEY` → 只读复用 `~/.chatlog/chatlog-server.json` 中已有的 `data_key`。密钥绝不打印到终端或写入报告。若以上都没有，且本机已有 chatlog 的明文镜像，会自动回退使用 chatlog 镜像。
+   - **本地镜像缓存**：默认写入 `~/.cache/wx-digest/db_mirror/<账号目录名>-<源路径hash>/`（目录 `0700`、数据库与 manifest 文件 `0600`），可用 `--db-cache-dir` 或环境变量 `WX_DIGEST_DB_CACHE_DIR` 更改。镜像按源 `.db` / `-wal` 的 `(size, mtime_ns)` 与密钥指纹增量复用：首次解密后，后续查询只重解有变动的库（本机实测约 2.3GB 首次约 10 秒，二次复用约 2 秒）。副本文件头已修补为独立明文 SQLite，所有读取均为 `mode=ro` + `PRAGMA query_only=ON`。
+   - **目录与路径参数**：
+     - `--data-dir`：微信原始账号目录（`.../xwechat_files/<账号目录>`，含 `db_storage` 和 `msg/attach`），默认从 `chatlog-server.json` 的 `data_dir` 读取，或从系统 `xwechat_files` 目录自动推导。
+     - `--db-dir`：可传**已解密的明文镜像目录**（含明文 `contact/contact.db` 时直接使用、零解密开销，完全兼容旧的 chatlog 镜像用法），也可直接传**微信加密的 `db_storage` 目录**（自动解密到镜像缓存）。默认不传时自动使用 `<data_dir>/db_storage`。
+   - **注意区分两类密钥**：`--db-key` 是打开 SQLite 数据库的 32 字节原始密钥（64 位 hex）；`--aes-key` 是解密图片 `.dat` 的 16 字节 AES 密钥（图片密钥可自动推导，见下条），两者不要混用。
 2. **图片密钥**：工具会从微信本地 `kvcomm` 缓存文件推导候选 AES/XOR 密钥，并用磁盘上真实 `.dat` 文件的解密头与 MD5 自动校验（**不需要扫进程内存**）。推导成功后缓存在 `~/.cache/wx-digest/img_keys.json`（权限 `0600`），下次直接复用并复核。
 3. **命令行工具与运行环境**：
-   - Python **3.10+**；图片 AES 解密需要 `pycryptodome` 或 `cryptography`；zstd 压缩消息需要 `zstandard`（或系统 `zstd` 命令，或 Python 3.14+ 内置 `compression.zstd`）。
+   - Python **3.10+**；数据库页 AES-CBC 与图片 AES-ECB 解密都需要 `pycryptodome` 或 `cryptography`（装其一即可）；zstd 压缩消息需要 `zstandard`（或系统 `zstd` 命令，或 Python 3.14+ 内置 `compression.zstd`）。
    - `ffmpeg`（转换 `wxgf` 必需，`brew install ffmpeg`）。
    - Go（首次遇到 `wxgf` 而 `bin/wxdat` 不存在时自动编译，也可提前 `make build-helper`；Go 模块只用 `mp4ff` 和 `uuid`，CGO 非必需）。
    - Pillow（可选，仅 `--summarize` 时用于长图切片/压缩）。
@@ -88,6 +92,15 @@ wx-digest digest \
 - 其他常用参数：`--no-thumbs`（不要缩略图，只要原图/高清图）、`--context-count 4`（每条前后各带几条上下文）、`--context-all`（所有消息都展开上下文）、`--keyword`（按正文关键词过滤目标发言）。
 
 不传 `--sender` 则导出该群时间范围内的**全体成员**图文。
+
+如果本机没有 chatlog 配置文件，显式指定微信账号目录与数据库密钥即可独立运行（首次自动解密数据库子集到本地镜像缓存）：
+
+```bash
+WX_DIGEST_DB_KEY="<64位hex数据库密钥>" wx-digest \
+  --data-dir "/path/to/xwechat_files/<账号目录>" \
+  --aes-key <16字符或32位hex图片密钥> --xor-key 0x18 \
+  digest --talker "示例群名称" --sender "某群友昵称" --start yesterday --out ./output/demo_digest
+```
 
 ### 3. 导出后直接调大模型看图写总结
 
@@ -156,6 +169,13 @@ wx-digest export-images --talker "群名" --sender "昵称" --start 2026-01-01 -
 
 # 直接批量解密已有的 .dat 文件或目录
 wx-digest decrypt-dat /path/to/Img --out ./output/dec_dat --include-thumbs
+
+# 单独把 SQLCipher 4 数据库解密成明文 SQLite 文件（自动合并已提交 WAL）
+wx-digest --db-key <64位hex> decrypt-db /path/to/contact.db --out ./output/contact_plain.db
+# 可选显式指定 WAL 文件（默认自动找 <input>-wal）：
+wx-digest --db-key <64位hex> decrypt-db /path/to/contact.db --wal /path/to/contact.db-wal --out ./output/contact_plain.db
+# 批量导出整个 db_storage 目录下所有 .db（目录模式导出全部 .db，不只是 wx-digest 所需子集）：
+WX_DIGEST_DB_KEY="<64位hex>" wx-digest decrypt-db /path/to/db_storage --out ./output/plain_dbs
 ```
 
 高级场景如果已经有图片密钥，也可以跳过 `kvcomm` 推导：`--aes-key <16字符或32位hex> --xor-key 0x18`。注意这类全局参数（含 `--db-dir`、`--data-dir` 等）按标准 argparse 规则要放在**子命令名前面**，例如：
@@ -168,8 +188,8 @@ wx-digest --aes-key 30313233343536373839616263646566 --xor-key 0x18 decrypt-dat 
 
 ## 七、隐私与安全说明
 
-- **只读源数据**：所有 SQLite 连接均为 `mode=ro` 并开启 `query_only`；不会写入或修改微信 `xwechat_files` 原始目录。解密后的图片和报告只写到 `--out` 指定目录。
-- **密钥本地保护**：图片密钥缓存写入 `~/.cache/wx-digest/img_keys.json`（目录 `0700`、文件 `0600`），可通过环境变量 `WX_DIGEST_CACHE_DIR` 改位置。不要把该文件或 `.env` 提交进 git。
+- **只读源数据**：所有源 SQLite 连接均为 `mode=ro` 并开启 `query_only`（明文库导出用 SQLite backup API 读取一致快照）；不会写入或修改微信 `xwechat_files` 原始目录。解密后的数据库镜像、图片和报告只写到本地缓存目录或 `--out` 指定目录。
+- **密钥与镜像本地保护**：数据库密钥只用于本地派生页密钥（不写日志、不进 manifest）；镜像缓存目录权限 `0700`、文件 `0600`、原子替换落盘。图片密钥缓存写入 `~/.cache/wx-digest/img_keys.json`（`0600`）。不要把镜像缓存、密钥文件或 `.env` 复制进仓库目录或提交进 git；不再需要时可手动删除 `~/.cache/wx-digest/db_mirror/`。
 - **远程上传边界**：默认 `digest`（不带 `--summarize`）完全不联网。只有显式运行 `summarize` / 加 `--summarize` 时，所选消息文本和图片才会发给你指定的大模型服务；请确认你信任该服务再开启。
 - **.gitignore**：已忽略数据库文件（`*.db*`）、`.dat`、`.wxgf`、`output/`、`.env`、`*keys*.json` 和编译产物 `bin/wxdat`，避免误把私人数据或密钥推到远端仓库。推送前仍建议跑一下 `git status` 人工确认。
 
@@ -181,9 +201,10 @@ wx-digest --aes-key 30313233343536373839616263646566 --xor-key 0x18 decrypt-dat 
 make test
 ```
 
-测试完全本地运行：使用运行时生成的合成 `.dat`（真实 AES-ECB 加密 + XOR 尾段）和临时 SQLite 库验证图文穿插、缩略图回退、合并转发解析、上下文截取、长图切片和 OpenAI/Anthropic 双协议请求格式（用本地 `127.0.0.1` mock HTTP 服务接收请求），不访问外部网络。
+测试完全本地运行：使用运行时生成的合成 `.dat`（真实 AES-ECB 加密 + XOR 尾段）和临时 SQLite 库验证图文穿插、缩略图回退、合并转发解析、上下文截取、长图切片和 OpenAI/Anthropic 双协议请求格式（用本地 `127.0.0.1` mock HTTP 服务接收请求）；`tests/test_db_crypto.py` 额外用合成密钥和 `SQLITE_FCNTL_RESERVE_BYTES=80` 构造 SQLCipher 4 加密库与 WAL（含已提交/未提交事务、checksum 损坏、错误密钥、增量镜像缓存），不访问外部网络、不读真实用户目录。
 
 ## 代码来源与致谢
 
 - Python 图片密钥推导与 `.dat` 解析逻辑抽取自本机 chatlog 项目的 `scripts/wechat-toolkit/wx_toolkit.py`，并做了路径/缓存解耦、时间解析与卡片解析增强。
+- `wx_digest/db_crypto.py` 的 SQLCipher 4 页布局（4096 页 / 80 字节 reserve / PBKDF2-HMAC-SHA512 / salt ^ 0x3a 的 MAC 密钥派生 / HMAC-SHA512 规则）、WAL 校验链与已提交前缀回放、解密后文件头修补参考并移植自 [WeFlow](https://github.com/334456777/WeFlow) 的 `crates/weflow-native/src/sqlcipher.rs`（WeFlow 根仓库为 Unlicense / 公共领域）。未使用 WeFlow 的进程断点/钩子取钥模块。
 - `helper/internal/wxgf/wxgf.go` 来自同项目 `pkg/util/dat2img/wxgf.go`（微信 wxgf 容器拆包与 HEVC 解码封装，底层调用 `ffmpeg` 与 `github.com/Eyevinn/mp4ff`），注释中参考了 `tujiaw/wechat_dat_to_image` 与 `LC044/WeChatMsg`。
