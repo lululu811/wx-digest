@@ -1,5 +1,7 @@
 # wx-digest
 
+[![Tests](https://github.com/lululu811/wx-digest/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/lululu811/wx-digest/actions/workflows/test.yml)
+
 macOS 微信 4.x 本地聊天「按人图文提取 + 汇总」独立工具箱。支持一键把某个群里（或私聊中）某个人在一段时间内发的**文字、图片、引用回复、链接卡片、小程序、合并转发文件清单**抽出来，连同**解密后的图片**按原始顺序穿插排好，自动补充周边上下文，并可选调用多模态大模型逐批看图生成最终汇总报告。
 
 > 适用平台：**macOS + 微信 4.x**（`.dat` 文件头 `07 08 56 32`，图片容器常为微信私有 `wxgf`）。
@@ -269,7 +271,11 @@ make test
 - 基础链路：合成 `.dat`（真实 AES-ECB 加密 + XOR 尾段）与临时 SQLite 库验证图文穿插、缩略图回退、合并转发解析、上下文截取、长图切片，以及 OpenAI/Anthropic 双协议请求格式（本地 `127.0.0.1` mock HTTP 服务）。
 - 数据库与镜像（`test_db_crypto.py` / `test_db_source.py`）：用合成密钥和 `SQLITE_FCNTL_RESERVE_BYTES=80` 构造 SQLCipher 4 加密库与 WAL，覆盖已提交/未提交事务、checksum 损坏、错误密钥、**仅 WAL 变化时的增量刷新（不触发全量解密、重放幂等、稳定性围栏重试）**、多库密钥环、`all_keys.json` 只读复用、部分分片未知密钥降级（清理过期镜像 + `unknownShards` 上报）与显式错 `--db-key` 严格报错。
 - 图片与身份（`test_image_store.py` / `test_identity_time.py`）：覆盖 `packed_info` MD5、`hardlink.db` 与 `<md5(chat)>` 精确路径定位（同尺寸诱饵不误配、精确命中零目录遍历）、`wxgf` 转换失败保护、legacy XOR、群名片 protobuf 解析与非好友按群名片提取、未命名群标题回退、转义 `recorditem` 解析、自然语言/相对时间与全局参数位置归一化。
-- MCP（`test_mcp.py`）：覆盖 JSON-RPC 生命周期、双帧格式解析、分页与字节预算截断、`--strip-wxid` 脱敏、原生 `image` 块返回、MCP 永不调 LLM 校验，以及真实子进程 stdio 通信与干净退出。仓库 `.github/workflows/test.yml` 默认在每次 push/PR 于 `ubuntu-latest`（Python 3.12，秒级分配 runner，单测均为合成数据与跨平台 SQLite 接口）上自动执行 `make build-helper` 与 `make test`；如需在 GitHub 上跑真 macOS CI，可在 Actions 页手动 `Run workflow` 勾选 `macos`（当前 GitHub macOS ARM64 runner 容量紧张，排队偶超 15 分钟会被队列超时取消），日常 macOS 验证直接在本机跑 `make test`。
+- MCP（`test_mcp.py`）：覆盖 JSON-RPC 生命周期、双帧格式解析、分页与字节预算截断、`--strip-wxid` 脱敏、原生 `image` 块返回、MCP 永不调 LLM 校验，以及真实子进程 stdio 通信与干净退出。CI 拆成两个独立 workflow：
+- `.github/workflows/test.yml`（`Tests`）：每次 push/PR 在 `ubuntu-latest`（Python 3.12，秒级分配 runner，单测均为合成数据与跨平台 SQLite 接口）上自动执行 `make build-helper` 与 `make test`；
+- `.github/workflows/macos-test.yml`（`Tests (macOS)`）：**仅在 Actions 页面手动点击 `Run workflow` 时触发**，在 `macos-latest` 上跑真 macOS 测试（不参与 push 自动触发，因此日常 push 的运行记录里只有全绿的 job，不会出现灰掉的 `Skipped` job；当前 GitHub macOS ARM64 runner 容量紧张，手动跑若排队超时可重试或在本机跑 `make test`）。
+
+本地运行测试时 `make test` 会自动优先使用仓库内 `.venv/bin/python`（不存在时才回退系统 `python3`），不激活虚拟环境也能直接跑。
 
 ## 代码来源与致谢
 
