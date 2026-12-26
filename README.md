@@ -269,7 +269,7 @@ make test
 - 基础链路：合成 `.dat`（真实 AES-ECB 加密 + XOR 尾段）与临时 SQLite 库验证图文穿插、缩略图回退、合并转发解析、上下文截取、长图切片，以及 OpenAI/Anthropic 双协议请求格式（本地 `127.0.0.1` mock HTTP 服务）。
 - 数据库与镜像（`test_db_crypto.py` / `test_db_source.py`）：用合成密钥和 `SQLITE_FCNTL_RESERVE_BYTES=80` 构造 SQLCipher 4 加密库与 WAL，覆盖已提交/未提交事务、checksum 损坏、错误密钥、**仅 WAL 变化时的增量刷新（不触发全量解密、重放幂等、稳定性围栏重试）**、多库密钥环、`all_keys.json` 只读复用、部分分片未知密钥降级（清理过期镜像 + `unknownShards` 上报）与显式错 `--db-key` 严格报错。
 - 图片与身份（`test_image_store.py` / `test_identity_time.py`）：覆盖 `packed_info` MD5、`hardlink.db` 与 `<md5(chat)>` 精确路径定位（同尺寸诱饵不误配、精确命中零目录遍历）、`wxgf` 转换失败保护、legacy XOR、群名片 protobuf 解析与非好友按群名片提取、未命名群标题回退、转义 `recorditem` 解析、自然语言/相对时间与全局参数位置归一化。
-- MCP（`test_mcp.py`）：覆盖 JSON-RPC 生命周期、双帧格式解析、分页与字节预算截断、`--strip-wxid` 脱敏、原生 `image` 块返回、MCP 永不调 LLM 校验，以及真实子进程 stdio 通信与干净退出。仓库 `.github/workflows/test.yml` 在 macOS（Python 3.11–3.13）上自动执行 `make build-helper` 与 `make test`。
+- MCP（`test_mcp.py`）：覆盖 JSON-RPC 生命周期、双帧格式解析、分页与字节预算截断、`--strip-wxid` 脱敏、原生 `image` 块返回、MCP 永不调 LLM 校验，以及真实子进程 stdio 通信与干净退出。仓库 `.github/workflows/test.yml` 在 macOS（Python 3.12，单任务模式以避开 macOS runner 排队拥堵）上自动执行 `make build-helper` 与 `make test`。
 
 ## 代码来源与致谢
 
