@@ -15,6 +15,7 @@ import array
 import hashlib
 import hmac
 import os
+import shutil
 import sqlite3
 import struct
 import sys
@@ -225,6 +226,35 @@ def is_plain_sqlite(path: str) -> bool:
         return False
 
 
+def verify_db_key(db_path: str, raw_key: bytes) -> bool:
+    """离线校验 raw_key 是否能通过第 1 页 HMAC（不修改源文件，不输出密钥）。"""
+    if not raw_key or len(raw_key) != 32:
+        return False
+    if is_plain_sqlite(db_path):
+        return True
+    try:
+        with open(db_path, "rb") as f:
+            p1 = f.read(PAGE_SIZE)
+        if len(p1) != PAGE_SIZE or p1 == ZERO_PAGE:
+            return False
+        PageCipher(raw_key, p1[:SALT_SIZE]).decrypt_page(1, p1)
+        return True
+    except (OSError, DbCryptoError):
+        return False
+
+
+def _file_sig(path: str) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (int(st.st_size), int(st.st_mtime_ns))
+
+
+def _source_stamp(db_path: str, wal_path: str | None) -> tuple:
+    return (_file_sig(db_path), _file_sig(wal_path) if wal_path else None)
+
+
 def _connect_ro(path: str) -> sqlite3.Connection:
     uri = "file:" + urllib.parse.quote(os.path.abspath(path)) + "?mode=ro"
     con = sqlite3.connect(uri, uri=True, timeout=30)
@@ -302,6 +332,7 @@ def decrypt_db_file(
             st_before = os.stat(src_abs)
         except OSError as e:
             raise DbCryptoError(f"无法读取数据库文件 {src_abs}: {e}") from e
+        stamp_before = _source_stamp(src_abs, wal_path)
         main_pages = st_before.st_size // PAGE_SIZE
         if main_pages < 1:
             raise DbCryptoError(f"数据库文件小于一个完整页（{st_before.st_size} 字节）: {src_abs}")
@@ -371,11 +402,8 @@ def decrypt_db_file(
                     pass
             raise
 
-        try:
-            st_after = os.stat(src_abs)
-        except OSError:
-            st_after = None
-        if st_after is None or (st_before.st_size, st_before.st_mtime_ns) != (st_after.st_size, st_after.st_mtime_ns):
+        stamp_after = _source_stamp(src_abs, wal_path)
+        if stamp_after[0] is None or stamp_after != stamp_before:
             last_changed = True
             if os.path.exists(tmp_path):
                 try:
@@ -398,3 +426,107 @@ def decrypt_db_file(
         return {"path": dst_abs, "pages": total_pages, "wal_frames": overlay.frames, "plain_passthrough": False}
 
     raise DbCryptoError(f"数据库在解密期间持续变动（checkpoint），多次重试未得到稳定快照: {src_abs}")
+
+
+def refresh_plain_with_wal(
+    src: str,
+    base_plain: str,
+    dst: str,
+    raw_key: bytes,
+    wal_src: str | None = None,
+) -> dict:
+    """主 .db 未变、仅 -wal 变化时的增量刷新：把已提交 WAL 页回放到已有明文副本上。
+
+    先将 `base_plain` 复制到目标目录临时文件，在临时文件内按页覆盖写并修补页数，
+    校验 `sqlite_master` 后原子替换 `dst`（`base_plain` 与 `dst` 可以是同一文件）。
+    前后同时校验源 `.db` 与 `-wal` 的 `(size, mtime_ns)`，期间有写入则重试。
+    """
+    if len(raw_key) != 32:
+        raise DbCryptoError("原始数据库密钥必须为 32 字节")
+    src_abs = os.path.abspath(src)
+    base_abs = os.path.abspath(base_plain)
+    dst_abs = os.path.abspath(dst)
+    if not os.path.isfile(src_abs) or not os.path.isfile(base_abs):
+        raise DbCryptoError(f"增量刷新所需文件不存在: {src_abs} 或 {base_abs}")
+    if not is_plain_sqlite(base_abs):
+        raise DbCryptoError(f"基础明文镜像头无效，无法做 WAL 增量刷新: {base_abs}")
+
+    wal_path = wal_src if wal_src is not None else src_abs + "-wal"
+    tmp_path = f"{dst_abs}.tmp-{os.getpid()}"
+    try:
+        for _ in range(3):
+            stamp_before = _source_stamp(src_abs, wal_path)
+            try:
+                with open(src_abs, "rb") as rf:
+                    p1_enc = rf.read(PAGE_SIZE)
+            except OSError as e:
+                raise DbCryptoError(f"无法读取数据库文件 {src_abs}: {e}") from e
+            if len(p1_enc) != PAGE_SIZE or p1_enc == ZERO_PAGE:
+                raise DbCryptoError(f"源库第 1 页读取异常，无法做 WAL 增量刷新: {src_abs}")
+            cipher = PageCipher(raw_key, p1_enc[:SALT_SIZE])
+            cipher.decrypt_page(1, p1_enc)  # 先验页 1 HMAC，确认 raw_key 与当前源库匹配
+
+            wal_bytes: bytes | None = None
+            if wal_path:
+                try:
+                    with open(wal_path, "rb") as wf:
+                        wal_bytes = wf.read()
+                except FileNotFoundError:
+                    wal_bytes = None
+            overlay = wal_overlay(wal_bytes)
+
+            shutil.copyfile(base_abs, tmp_path)
+            os.chmod(tmp_path, 0o600)
+            total_pages = overlay.db_pages
+            if total_pages is not None:
+                total_pages = max(1, total_pages)
+                with open(tmp_path, "r+b") as out_f:
+                    p1_plain = None
+                    for w_pgno, w_off in sorted(overlay.pages.items()):
+                        if w_pgno < 1 or w_pgno > total_pages or wal_bytes is None:
+                            continue
+                        dec = cipher.decrypt_page(w_pgno, wal_bytes[w_off : w_off + PAGE_SIZE])
+                        if w_pgno == 1:
+                            p1_plain = dec
+                        else:
+                            out_f.seek((w_pgno - 1) * PAGE_SIZE)
+                            out_f.write(dec)
+                    if p1_plain is None:
+                        out_f.seek(0)
+                        p1_plain = out_f.read(PAGE_SIZE)
+                    out_f.seek(0)
+                    out_f.write(patch_header(p1_plain, total_pages))
+                    out_f.truncate(total_pages * PAGE_SIZE)
+                    out_f.flush()
+                    os.fsync(out_f.fileno())
+
+            stamp_after = _source_stamp(src_abs, wal_path)
+            if stamp_after[0] is None or stamp_after != stamp_before:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+                continue
+
+            _check_decrypted_sqlite(tmp_path)
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, dst_abs)
+            base_pages = total_pages if total_pages is not None else (os.path.getsize(dst_abs) // PAGE_SIZE)
+            return {
+                "path": dst_abs,
+                "pages": base_pages,
+                "wal_frames": overlay.frames,
+                "wal_incremental": True,
+            }
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+    if os.path.exists(tmp_path):
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+    raise DbCryptoError(f"数据库 WAL 在增量回放期间持续变动，多次重试未得到稳定快照: {src_abs}")

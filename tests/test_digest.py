@@ -44,6 +44,7 @@ class DigestEndToEndTests(unittest.TestCase):
     def _run_digest(self, extra=None, out_name="out"):
         out_dir = os.path.join(self.tmp.name, out_name)
         argv = [
+            "--chatlog-home", os.path.join(self.tmp.name, "chatlog_home"),
             "--db-dir", self.env.db_dir,
             "--data-dir", self.env.data_dir,
             "--aes-key", AES_KEY_HEX,
@@ -146,6 +147,7 @@ class DigestEndToEndTests(unittest.TestCase):
         out_dir = os.path.join(self.tmp.name, "out_group")
         with redirect_stdout(io.StringIO()):
             cli.main([
+                "--chatlog-home", os.path.join(self.tmp.name, "chatlog_home"),
                 "--db-dir", self.env.db_dir,
                 "--data-dir", self.env.data_dir,
                 "--aes-key", AES_KEY_HEX,

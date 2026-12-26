@@ -163,6 +163,9 @@ class DbCryptoTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = self._tmp.name
         self.addCleanup(self._tmp.cleanup)
+        home_patch = mock.patch.dict(os.environ, {"HOME": self.root}, clear=False)
+        home_patch.start()
+        self.addCleanup(home_patch.stop)
 
     def test_parse_db_key(self):
         self.assertEqual(db_crypto.parse_db_key("  " + TEST_KEY.hex().upper() + "\n"), TEST_KEY)

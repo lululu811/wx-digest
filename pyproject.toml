@@ -1,12 +1,14 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "wx-digest"
-version = "0.1.0"
+version = "0.2.0"
 description = "macOS WeChat 4.x local chat and image extractor with per-sender interleaved digest and optional multimodal LLM summarization"
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.10"
 dependencies = []
 

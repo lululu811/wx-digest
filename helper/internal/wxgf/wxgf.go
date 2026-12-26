@@ -1,3 +1,7 @@
+// This file is derived from github.com/sjzar/chatlog (pkg/util/dat2img/wxgf.go),
+// licensed under the Apache License, Version 2.0 (see repository root LICENSE and NOTICE).
+// Modified for wx-digest: package name changed from `dat2img` to `wxgf` for the standalone
+// `wxdat-helper` module; algorithm and logic are otherwise identical to upstream.
 package wxgf
 
 import (

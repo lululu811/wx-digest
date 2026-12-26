@@ -1,0 +1,41 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Python package with extras
+        run: python -m pip install -e ".[all]"
+
+      - name: Ensure ffmpeg and build wxdat helper
+        run: |
+          command -v ffmpeg >/dev/null || brew install ffmpeg
+          make build-helper
+          ./bin/wxdat 2>&1 || true
+
+      - name: Run unit tests (strict ResourceWarning)
+        run: make test
+
+      - name: CLI smoke check
+        run: |
+          python -m wx_digest --version
+          python -m wx_digest mcp --print-config

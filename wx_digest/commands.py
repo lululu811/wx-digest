@@ -25,6 +25,7 @@ def _db_dir(g: GlobalOptions) -> str:
         data_dir=g.data_dir,
         db_dir=g.db_dir,
         db_key=g.db_key,
+        db_keys_file=getattr(g, "db_keys_file", None),
         db_cache_dir=g.db_cache_dir,
         on_progress=info,
     )
@@ -40,6 +41,7 @@ def _verification_db_dir(g: GlobalOptions) -> str:
         data_dir=g.data_dir,
         db_dir=g.db_dir,
         db_key=g.db_key,
+        db_keys_file=getattr(g, "db_keys_file", None),
         db_cache_dir=g.db_cache_dir,
     )
 
@@ -179,26 +181,21 @@ def run_export_chat(
     first: bool = False,
 ) -> dict:
     db_dir = _db_dir(g)
+    talker, talker_name = messages.resolve_talker(db_dir, talker_query, first)
     contacts = messages.load_contact_map(db_dir)
-    rooms = messages.list_chatrooms(db_dir)
-
-    talker = talker_query if talker_query in contacts or talker_query in rooms else None
-    if talker is None:
-        if talker_query.endswith("@chatroom"):
-            talker = talker_query
-        else:
-            merged = {**contacts, **rooms}
-            talker = messages.resolve_entity(talker_query, merged, "聊天对象", first)
-    talker_name = (contacts.get(talker) or rooms.get(talker, {})).get("display", talker)
+    group_nicks = messages.load_group_nicknames(db_dir, talker)
 
     sender_wxid = None
     sender_label = "全部成员"
     if sender_query:
-        sender_wxid = sender_query
-        if sender_wxid not in contacts:
-            sender_wxid = messages.resolve_entity(sender_query, contacts, "联系人", first)
-        c = contacts.get(sender_wxid, {})
-        sender_label = c.get("display") or sender_wxid
+        sender_wxid, sender_label = messages.resolve_sender_in_chat(
+            db_dir,
+            talker,
+            sender_query,
+            contacts=contacts,
+            group_nicks=group_nicks,
+            take_first=first,
+        )
 
     start_ts = messages.parse_time(start)
     end_ts = messages.parse_time(end, is_end=True)
@@ -222,7 +219,7 @@ def run_export_chat(
             "talker": talker,
             "talkerName": talker_name,
             "sender": r["sender"],
-            "senderName": contacts.get(r["sender"], {}).get("display", r["sender"]),
+            "senderName": messages.group_display_name(contacts, group_nicks, r["sender"]),
             "type": r["type"],
             "subType": r["subType"],
             "server_id": r["serverId"],
@@ -231,6 +228,8 @@ def run_export_chat(
         for k in ("reply", "quote", "url", "file_size", "items"):
             if k in r:
                 rec[k] = r[k]
+        if group_nicks.get(r["sender"]):
+            rec["groupNickname"] = group_nicks[r["sender"]]
         formatted.append(rec)
 
     os.makedirs(out, exist_ok=True)
@@ -287,19 +286,19 @@ def run_export_images(
 ) -> dict:
     db_dir = _db_dir(g)
     data_dir = _data_dir(g)
+    talker, talker_name = messages.resolve_talker(db_dir, talker_query, first)
     contacts = messages.load_contact_map(db_dir)
-    rooms = messages.list_chatrooms(db_dir)
-
-    talker = talker_query if talker_query.endswith("@chatroom") else None
-    if talker is None:
-        try:
-            talker = messages.resolve_entity(talker_query, rooms, "群聊", first)
-        except messages.TargetNotFoundError:
-            talker = messages.resolve_entity(talker_query, contacts, "聊天对象", first)
-    talker_name = (rooms.get(talker) or contacts.get(talker, {})).get("display", talker)
+    group_nicks = messages.load_group_nicknames(db_dir, talker)
     sender_wxid = None
     if sender_query:
-        sender_wxid = sender_query if sender_query in contacts else messages.resolve_entity(sender_query, contacts, "联系人", first)
+        sender_wxid, _ = messages.resolve_sender_in_chat(
+            db_dir,
+            talker,
+            sender_query,
+            contacts=contacts,
+            group_nicks=group_nicks,
+            take_first=first,
+        )
 
     key = _resolve_image_key(g, verification_db_dir=db_dir)
     info(f"使用已验证图片密钥: aes={key.aes_text or key.aes.hex()} (bytes={key.aes!r}), xor={hex(key.xor)}")
@@ -384,8 +383,33 @@ def run_decrypt_dat(
     return summary
 
 
+def _rel_hint_for_file(src: str) -> str:
+    parent = os.path.basename(os.path.dirname(src))
+    grand = os.path.basename(os.path.dirname(os.path.dirname(src)))
+    if grand == "db_storage":
+        return f"{parent}/{os.path.basename(src)}"
+    return os.path.basename(src)
+
+
+def _decrypt_one_strict(src: str, dst: str, ring: db_source.KeyRing, rel_hint: str, wal: str | None = None) -> dict:
+    candidates, _strict = ring.candidates_for(rel_hint)
+    if not candidates:
+        raise db_source.DbKeyMissingError(f"{rel_hint} 在 --db-keys-file / 自动密钥源中没有对应密钥，也未提供默认 --db-key")
+    last_err: Exception | None = None
+    for key in candidates:
+        try:
+            return db_crypto.decrypt_db_file(src, dst, key, wal_src=wal)
+        except db_crypto.DbCryptoError as e:
+            last_err = e
+    raise db_source.DbKeyRejectedError(f"{rel_hint} 数据库密钥被拒绝或源数据库损坏: {last_err}") from last_err
+
+
 def run_decrypt_db(g: GlobalOptions, *, input_path: str, out: str, wal: str | None = None) -> dict:
-    raw_key = db_source.resolve_db_key(chatlog_home=g.chatlog_home, db_key=g.db_key)
+    ring = db_source.resolve_key_ring(
+        chatlog_home=g.chatlog_home,
+        db_key=g.db_key,
+        db_keys_file=getattr(g, "db_keys_file", None),
+    )
     src = os.path.abspath(os.path.expanduser(input_path))
     out_abs = os.path.abspath(os.path.expanduser(out))
     if not os.path.exists(src):
@@ -395,7 +419,7 @@ def run_decrypt_db(g: GlobalOptions, *, input_path: str, out: str, wal: str | No
 
     if os.path.isfile(src):
         dst = os.path.join(out_abs, os.path.basename(src)) if os.path.isdir(out_abs) else out_abs
-        r = db_crypto.decrypt_db_file(src, dst, raw_key, wal_src=wal)
+        r = _decrypt_one_strict(src, dst, ring, _rel_hint_for_file(src), wal=wal)
         summary = {"mode": "file", "files": 1, "detail": r}
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return summary
@@ -411,7 +435,7 @@ def run_decrypt_db(g: GlobalOptions, *, input_path: str, out: str, wal: str | No
         dirs[:] = sorted(d for d in dirs if not d.startswith("."))
         for f in sorted(files):
             if f.endswith(".db") and not f.startswith("."):
-                rels.append(os.path.relpath(os.path.join(root, f), src))
+                rels.append(os.path.relpath(os.path.join(root, f), src).replace(os.sep, "/"))
     rels.sort()
     if not rels:
         raise db_crypto.DbCryptoError(f"目录下未找到 .db 数据库文件: {src}")
@@ -426,7 +450,7 @@ def run_decrypt_db(g: GlobalOptions, *, input_path: str, out: str, wal: str | No
         if os.path.realpath(parent) != out_real:
             os.chmod(parent, 0o700)
         info(f"解密数据库 {rel}")
-        r = db_crypto.decrypt_db_file(os.path.join(src, rel), dst_path, raw_key)
+        r = _decrypt_one_strict(os.path.join(src, rel), dst_path, ring, rel)
         total_pages += r["pages"]
         if r["plain_passthrough"]:
             plain_count += 1
@@ -525,8 +549,8 @@ def register_cli(subparsers) -> None:
     )
     c.add_argument("--talker", required=True)
     c.add_argument("--sender", default=None)
-    c.add_argument("--start", default=None, help="开始时间（支持 today/yesterday）")
-    c.add_argument("--end", default=None, help="结束时间")
+    c.add_argument("--start", default=None, help="开始时间（支持 YYYY-MM-DD、today/yesterday/前天/上周、24h/7d、N天前）")
+    c.add_argument("--end", default=None, help="结束时间（仅给日期/星期/月默认包含到期末 23:59:59）")
     c.add_argument("--keyword", default=None)
     c.add_argument("--format", choices=["txt", "json", "both"], default="txt")
     c.add_argument("--limit", type=int, default=0)
@@ -553,7 +577,7 @@ def register_cli(subparsers) -> None:
 
     d = subparsers.add_parser(
         "decrypt-dat",
-        help="批量解密指定的 .dat 文件或目录为 JPG/PNG",
+        help="批量解密指定的 .dat 文件或目录为 JPG/PNG（支持 V4Format1/2 与 legacy XOR）",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     d.add_argument("input", nargs="+")

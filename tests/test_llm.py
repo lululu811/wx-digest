@@ -228,3 +228,35 @@ class LLMTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ImageMimeSafetyTests(unittest.TestCase):
+    def test_bmp_without_pillow_never_emits_image_bmp_and_with_pillow_becomes_jpeg(self):
+        import sys
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bmp_path = Path(tmp, "sample.bmp")
+            if HAS_PIL:
+                from PIL import Image
+
+                Image.new("RGB", (16, 16), "red").save(bmp_path, format="BMP")
+                # 有 Pillow 时：BMP 经 Image.open 解码并转成 image/jpeg
+                parts = llm.prepare_image_parts(str(bmp_path))
+                self.assertEqual(parts[0][1], "image/jpeg")
+            else:
+                bmp_path.write_bytes(b"BM" + b"\x00" * 100)
+
+            # 模拟无 Pillow 环境：BMP 不能返回 image/bmp，也不能冒充 image/jpeg，必须明确报错提示装 Pillow
+            with mock.patch.dict(sys.modules, {"PIL": None, "PIL.Image": None}):
+                with self.assertRaises(RuntimeError) as ctx:
+                    llm.prepare_image_parts(str(bmp_path))
+                self.assertIn("Pillow", str(ctx.exception))
+                self.assertNotIn("image/bmp", str(ctx.exception))
+
+            # 模拟无 Pillow 环境下的 PNG 合法直传
+            png_path = Path(tmp, "tiny.png")
+            png_path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+            with mock.patch.dict(sys.modules, {"PIL": None, "PIL.Image": None}):
+                parts = llm.prepare_image_parts(str(png_path))
+            self.assertEqual(parts[0][1], "image/png")

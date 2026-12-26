@@ -1,0 +1,120 @@
+wx-digest
+Copyright 2026 lululu811 and wx-digest contributors
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use
+this file except in compliance with the License. You may obtain a copy of the
+License at:
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software distributed
+under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+CONDITIONS OF ANY KIND, either express or implied.
+
+======================================================================
+Third-Party Source Attribution & Bundled License Notices
+======================================================================
+
+This product includes or derives from software from the following projects,
+with modifications as described below. The full Apache-2.0 text is in `LICENSE`.
+
+----------------------------------------------------------------------
+1. chatlog — Apache License 2.0
+----------------------------------------------------------------------
+Source: https://github.com/sjzar/chatlog
+Original file: pkg/util/dat2img/wxgf.go (author: Sarv / chatlog contributors)
+License: Apache License, Version 2.0 (verified from upstream repository LICENSE)
+Used in: helper/internal/wxgf/wxgf.go
+Modifications: package name changed from `dat2img` to `wxgf` for the standalone
+`wxdat-helper` Go module; algorithm and logic otherwise unchanged.
+Note: `helper/cmd/wxdat/main.go` calls this package to extract/convert wxgf
+containers by invoking an external `ffmpeg` process.
+
+----------------------------------------------------------------------
+2. WeFlow — Unlicense (Public Domain)
+----------------------------------------------------------------------
+Source: https://github.com/334456777/WeFlow
+Original file: crates/weflow-native/src/sqlcipher.rs
+License: The Unlicense (public domain dedication; WeFlow root LICENSE file)
+Used in: wx_digest/db_crypto.py (SQLCipher 4 page layout parameters and WAL
+validation/replay rules ported to Python).
+Modifications: reimplemented in Python (`PageCipher`, `wal_overlay`,
+`refresh_plain_with_wal`, `decrypt_db_file`) integrated with wx-digest's
+plaintext mirror lifecycle. No process-hook key-extraction code from WeFlow
+(nor any CC BY-NC-SA-licensed code) is included.
+
+----------------------------------------------------------------------
+3. Format Reference Acknowledgments (no source code copied)
+----------------------------------------------------------------------
+- tujiaw/wechat_dat_to_image (https://github.com/tujiaw/wechat_dat_to_image):
+  referenced only as format documentation background for legacy `.dat` XOR.
+- LC044/WeChatMsg (https://github.com/LC044/WeChatMsg):
+  referenced only in upstream comments as background on WeChat image containers.
+
+----------------------------------------------------------------------
+4. Go Module Dependencies (compiled into `bin/wxdat` when built)
+----------------------------------------------------------------------
+When `bin/wxdat` is compiled and distributed, the following Go dependencies are
+linked into the binary. Their license terms are reproduced verbatim below to
+satisfy redistribution notice requirements.
+
+(A) github.com/Eyevinn/mp4ff (v0.49.0) — MIT License
+
+MIT License
+
+Copyright (c) 2019-2022 Edgeware AB, 2023- Eyevinn Technology AB
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+(B) github.com/google/uuid (v1.6.0) — BSD 3-Clause License
+
+Copyright (c) 2009,2014 Google Inc. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google Inc. nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+----------------------------------------------------------------------
+5. External Tools (invoked as separate processes, not linked)
+----------------------------------------------------------------------
+`ffmpeg` is executed as an external command-line program by the user-installed
+binary on the host system and is not linked into wx-digest; it remains under its
+own license terms.

@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -143,12 +144,47 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(rec["xor_key"], 0x1F)
         self.assertTrue(rec["from_manual"])
 
+    def test_export_chat_limit_with_system_and_empty_rows_returns_full_limit(self):
+        import sqlite3
+
+        from tests.fixtures import _ts
+
+        mdb = os.path.join(self.env.db_dir, "message", "message_0.db")
+        con = sqlite3.connect(mdb)
+        tname = "Msg_" + hashlib.md5(TALKER.encode()).hexdigest()
+        rows = []
+        for i in range(15):
+            lt = 10000 if i % 3 == 0 else 1
+            content = "系统提示" if lt == 10000 else ("" if i % 5 == 2 else f"非空正文{i}")
+            rows.append((800 + i, 780000 + i, lt, 1, _ts(15, i, 0), content, None))
+        con.executemany(f"INSERT INTO {tname} VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+        con.commit()
+        con.close()
+
+        out_dir = os.path.join(self.tmp.name, "chat_limit_out")
+        stdout = self._run(
+            self.global_args + [
+                "export-chat",
+                "--talker", TALKER,
+                "--start", BASE_DAY,
+                "--end", BASE_DAY,
+                "--limit", "8",
+                "--format", "json",
+                "--out", out_dir,
+            ]
+        )
+        summary = json.loads(stdout)
+        self.assertEqual(summary["messages"], 8, "窗口混有系统消息和空文本时 --limit 8 必须导出满 8 条有效消息")
+        rows_out = json.loads(Path(summary["files"][0]).read_text(encoding="utf-8"))
+        self.assertEqual(len(rows_out), 8)
+        self.assertTrue(all(r["content"] for r in rows_out))
+
     def test_single_parser_exposes_all_commands(self):
         parser = cli.build_parser()
         sub_action = next(a for a in parser._actions if hasattr(a, "choices") and a.choices)
         self.assertEqual(
             set(sub_action.choices),
-            {"digest", "summarize", "search", "rooms", "keygen", "export-chat", "export-images", "decrypt-dat", "decrypt-db"},
+            {"digest", "summarize", "search", "rooms", "keygen", "export-chat", "export-images", "decrypt-dat", "decrypt-db", "mcp"},
         )
 
 

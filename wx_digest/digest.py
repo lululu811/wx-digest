@@ -12,7 +12,6 @@ import argparse
 import datetime as dt
 import json
 import os
-import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 
@@ -89,9 +88,9 @@ def register_cli(subparsers) -> None:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p.add_argument("--talker", required=True, help="群名/联系人昵称/备注/wxid/chatroom id（模糊匹配多个时会列出候选）")
-    p.add_argument("--sender", default=None, help="只看某人的发言（昵称/备注/wxid）；不传则导出该群全体成员")
-    p.add_argument("--start", default="yesterday", help="开始时间：YYYY-MM-DD、'YYYY-MM-DD HH:MM'、today/yesterday（可带 HH:MM）。默认昨天")
-    p.add_argument("--end", default="today", help="结束时间（仅给日期默认包含到当天 23:59:59）。默认今天")
+    p.add_argument("--sender", default=None, help="只看某人的发言（昵称/备注/群名片/wxid）；不传则导出该群全体成员")
+    p.add_argument("--start", default="yesterday", help="开始时间：YYYY-MM-DD、'YYYY-MM-DD HH:MM'、today/yesterday/前天/上周、24h/7d、N天前。默认昨天")
+    p.add_argument("--end", default="today", help="结束时间（仅给日期/星期/月默认包含期末 23:59:59）。默认今天")
     p.add_argument("--keyword", default=None, help="只保留正文包含该关键词的目标发言（上下文仍按原群顺序匹配）")
     p.add_argument("--context-count", type=int, default=4, help="每条目标发言最多附带前后各几条其他群友发言（写入 JSON 及短消息 Markdown）")
     p.add_argument("--context-span", type=int, default=3600, help="查找周边上下文的最大时间窗口（秒）")
@@ -111,35 +110,22 @@ def _run_cli(global_options: GlobalOptions, args) -> None:
     cmd_digest(global_options, _options_from_namespace(args))
 
 
-def _looks_like_id(s: str) -> bool:
-    return bool(re.match(r"^[A-Za-z0-9_@.\-]{4,64}$", s))
-
-
 def resolve_targets(db_dir: str, *, talker_query: str, sender_query: str | None, first: bool) -> dict:
+    talker, talker_name = messages.resolve_talker(db_dir, talker_query, first)
     contacts = messages.load_contact_map(db_dir)
-    rooms = messages.list_chatrooms(db_dir)
-    merged = {**contacts, **rooms}
-
-    talker = talker_query
-    if talker not in merged and not talker.endswith("@chatroom"):
-        talker = messages.resolve_entity(talker_query, merged, "聊天对象", first)
-    talker_name = (contacts.get(talker) or rooms.get(talker, {})).get("display", talker)
+    group_nicks = messages.load_group_nicknames(db_dir, talker)
 
     sender_wxid = None
     sender_label = "全部成员"
     if sender_query:
-        sender_wxid = sender_query
-        sender_label = sender_query
-        if sender_wxid not in contacts:
-            try:
-                sender_wxid = messages.resolve_entity(sender_query, contacts, "联系人", first)
-            except messages.TargetNotFoundError:
-                if _looks_like_id(sender_query):
-                    sender_wxid = sender_query
-                else:
-                    raise
-        c = contacts.get(sender_wxid, {})
-        sender_label = c.get("display") or sender_query
+        sender_wxid, sender_label = messages.resolve_sender_in_chat(
+            db_dir,
+            talker,
+            sender_query,
+            contacts=contacts,
+            group_nicks=group_nicks,
+            take_first=first,
+        )
 
     return {
         "talker": talker,
@@ -149,17 +135,17 @@ def resolve_targets(db_dir: str, *, talker_query: str, sender_query: str | None,
     }
 
 
-def _ctx_brief(rows: list[dict], contacts: dict) -> dict:
+def _ctx_brief(rows: list[dict], names: dict[str, str]) -> dict:
     return {
         "time": rows["time"][11:],
         "date": rows["date"],
         "sender": rows["sender"],
-        "senderName": contacts.get(rows["sender"], {}).get("display", rows["sender"]),
+        "senderName": names.get(rows["sender"], rows["sender"]),
         "content": rows["content"],
     }
 
 
-def collect_neighbors(rows: list[dict], idx: int, contacts: dict, exclude_sender: str | None, count: int, max_seconds: int) -> dict:
+def collect_neighbors(rows: list[dict], idx: int, names: dict[str, str], exclude_sender: str | None, count: int, max_seconds: int) -> dict:
     target_ts = rows[idx]["ts"]
     before, after = [], []
     if count <= 0:
@@ -167,7 +153,7 @@ def collect_neighbors(rows: list[dict], idx: int, contacts: dict, exclude_sender
     j = idx - 1
     while j >= 0 and target_ts - rows[j]["ts"] <= max_seconds:
         if not exclude_sender or rows[j]["sender"] != exclude_sender:
-            before.append(_ctx_brief(rows[j], contacts))
+            before.append(_ctx_brief(rows[j], names))
             if len(before) >= count:
                 break
         j -= 1
@@ -175,7 +161,7 @@ def collect_neighbors(rows: list[dict], idx: int, contacts: dict, exclude_sender
     j = idx + 1
     while j < len(rows) and rows[j]["ts"] - target_ts <= max_seconds:
         if not exclude_sender or rows[j]["sender"] != exclude_sender:
-            after.append(_ctx_brief(rows[j], contacts))
+            after.append(_ctx_brief(rows[j], names))
             if len(after) >= count:
                 break
         j += 1
@@ -203,6 +189,7 @@ def cmd_digest(global_options: GlobalOptions, opts: DigestOptions) -> dict:
         data_dir=global_options.data_dir,
         db_dir=global_options.db_dir,
         db_key=global_options.db_key,
+        db_keys_file=getattr(global_options, "db_keys_file", None),
         db_cache_dir=global_options.db_cache_dir,
         on_progress=info,
     )
@@ -235,6 +222,11 @@ def cmd_digest(global_options: GlobalOptions, opts: DigestOptions) -> dict:
         end_ts=end_ts + context_span,
     )
     contacts = messages.load_contact_map(db_dir)
+    group_nicks = messages.load_group_nicknames(db_dir, talker)
+    display_names = {
+        u: messages.group_display_name(contacts, group_nicks, u)
+        for u in (set(contacts) | set(group_nicks) | {r["sender"] for r in wide_rows})
+    }
 
     target_rows = []
     target_indices = []
@@ -280,8 +272,8 @@ def cmd_digest(global_options: GlobalOptions, opts: DigestOptions) -> dict:
 
     public_rows = []
     for r, wide_idx in zip(target_rows, target_indices):
-        pub = bundle.public_row(r, contacts)
-        pub["context"] = collect_neighbors(wide_rows, wide_idx, contacts, targets["sender"], context_count, context_span)
+        pub = bundle.public_row(r, contacts, group_nicks)
+        pub["context"] = collect_neighbors(wide_rows, wide_idx, display_names, targets["sender"], context_count, context_span)
         public_rows.append(pub)
 
     by_date = Counter(m["date"] for m in public_rows)
@@ -296,6 +288,7 @@ def cmd_digest(global_options: GlobalOptions, opts: DigestOptions) -> dict:
         "end": dt.datetime.fromtimestamp(end_ts).strftime("%Y-%m-%d %H:%M:%S"),
         "generatedAt": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "contextCount": context_count,
+        "unknownShards": db_source.read_mirror_info(db_dir).get("unknownShards", []),
         "stats": {
             "totalMessages": len(public_rows),
             "byDate": dict(sorted(by_date.items())),

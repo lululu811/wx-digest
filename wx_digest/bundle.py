@@ -43,9 +43,13 @@ def should_include_context(row: dict, *, context_all: bool, context_char_thresho
     return row.get("quote") is None and _plain_len(row) <= context_char_threshold
 
 
-def public_row(row: dict, contacts: dict) -> dict:
+def public_row(row: dict, contacts: dict, group_nicks: dict | None = None) -> dict:
     out = {k: v for k, v in row.items() if not k.startswith("_") and k != "ts"}
-    out["senderName"] = row.get("senderName") or contacts.get(row["sender"], {}).get("display", row["sender"])
+    c = contacts.get(row["sender"], {})
+    gnick = (group_nicks or {}).get(row["sender"], "")
+    out["senderName"] = row.get("senderName") or c.get("remark") or gnick or c.get("nick") or row["sender"]
+    if gnick:
+        out["groupNickname"] = gnick
     if out.get("type") == 3:
         out.setdefault("imageFile", None)
         out.setdefault("imageQuality", "missing")
@@ -69,6 +73,8 @@ def render_message_body(pub: dict) -> str:
             lines.append("> ⚠️ 本机仅下载了缩略图，未下载原图，图中细小文字可能不清晰。")
         elif q == "missing":
             lines.append("> ⚠️ 本地磁盘未找到对应图片缓存文件（可能已过期或从未下载）。")
+        elif not pub.get("imageFile"):
+            lines.append("> ⚠️ 图片文件未能导出或转换为可展示格式（已保留原始来源路径供排查）。")
     else:
         lines.append(pub.get("content", ""))
         if pub.get("url"):
@@ -96,6 +102,11 @@ def render_timeline_md(meta: dict, public_rows: list[dict], context_all: bool, c
         f"- 图片消息：**{stats['totalImages']}** 张；原图 {stats['imagesOriginal']}、高清 {stats['imagesHd']}、缩略图 {stats['imagesThumbnail']}、未找到/未导出 {stats['imagesMissing']}",
         f"- 带引用消息 {stats['quoteCount']} 条，带合并转发 {stats['mergedForwardCount']} 条，链接卡片 {stats['linkCardCount']} 条",
     ]
+    if meta.get("unknownShards"):
+        lines.append(
+            "- ⚠️ **部分分片未纳入本次提取**：以下数据库因缺少可用密钥未解密同步，本报告统计不代表完整记录："
+            + "、".join(f"`{r}`" for r in meta["unknownShards"])
+        )
     if stats.get("timestampClusters"):
         lines.append("- **同秒密集入库提示**：以下时间点出现大量消息挤在同一秒（多为批量转发或多端同步的时间戳，而非逐条写作时间，图内原始日期/编号更值得参考）：")
         for c in stats["timestampClusters"]:

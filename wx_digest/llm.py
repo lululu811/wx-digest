@@ -241,19 +241,39 @@ def _extract_text(data: dict, api_format: str) -> str:
     raise RuntimeError(f"Anthropic 兼容响应中未找到 text 块: {json.dumps(data, ensure_ascii=False)[:500]}")
 
 
+_SAFE_FALLBACK_MIME = {
+    ".png": "image/png",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+}
+
+
+def _raw_fallback_part(path: str, max_bytes: int, reason: str) -> list[tuple[bytes, str]]:
+    ext = os.path.splitext(path)[1].lower()
+    mt = _SAFE_FALLBACK_MIME.get(ext)
+    if mt is None:
+        raise RuntimeError(
+            f"图片 {path} 格式为 {ext or '未知'}，视觉接口不接受该原生 MIME；请安装 Pillow 转码为 JPEG（pip install pillow）"
+        )
+    raw = Path(path).read_bytes()
+    if len(raw) > max_bytes:
+        raise RuntimeError(f"图片 {path} {reason}，且超过 {max_bytes} 字节无法压缩：请安装 Pillow（pip install pillow）")
+    return [(raw, mt)]
+
+
 def prepare_image_parts(path: str, max_height: int = 6000, max_bytes: int = 3_500_000, max_width: int = 1568) -> list[tuple[bytes, str]]:
     """Return list of (bytes, media_type), slicing very tall screenshots with slight overlap."""
     try:
         from PIL import Image  # type: ignore
     except ImportError:
-        raw = Path(path).read_bytes()
-        if len(raw) > max_bytes:
-            raise RuntimeError(f"图片 {path} 超过 {max_bytes} 字节且未安装 Pillow 无法压缩/切片，请 pip install pillow")
-        ext = os.path.splitext(path)[1].lower()
-        mt = "image/png" if ext == ".png" else ("image/gif" if ext == ".gif" else "image/jpeg")
-        return [(raw, mt)]
+        return _raw_fallback_part(path, max_bytes, "未安装 Pillow")
 
-    im = Image.open(path).convert("RGB")
+    try:
+        im = Image.open(path).convert("RGB")
+    except Exception:
+        return _raw_fallback_part(path, max_bytes, "无法被 Pillow 解码")
     w, h = im.size
     slices = []
     if h > max_height:

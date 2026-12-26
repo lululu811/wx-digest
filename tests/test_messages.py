@@ -64,5 +64,27 @@ class MessagesTests(unittest.TestCase):
         self.assertEqual([r["serverId"] for r in images], [910002, 910004])
 
 
+    def test_limit_with_skip_empty_and_system_rows_matches_unfiltered_slice(self):
+        mdb = os.path.join(self.env.db_dir, "message", "message_0.db")
+        con = sqlite3.connect(mdb)
+        tname = messages.message_table_name("12345678@chatroom")
+        # 插入空文本消息和系统消息混在普通消息之间
+        extra = []
+        for i in range(12):
+            lt = 10002 if i % 3 == 0 else 1
+            content = "10002撤回" if lt == 10002 else ("" if i % 4 == 1 else f"有效发言{i}")
+            extra.append((700 + i, 880000 + i, lt, 1, _ts(14, i, 0), content, None))
+        con.executemany(f"INSERT INTO {tname} VALUES (?, ?, ?, ?, ?, ?, ?)", extra)
+        con.commit()
+        con.close()
+
+        all_nonempty = messages.query_messages(self.env.db_dir, "12345678@chatroom", skip_empty=True)
+        for offset in (0, 3, 7):
+            got = messages.query_messages(
+                self.env.db_dir, "12345678@chatroom", limit=5, offset=offset, skip_empty=True
+            )
+            self.assertEqual(got, all_nonempty[offset : offset + 5], "skip_empty=True 时 limit 不得因空文本/系统行截断而不足量")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,7 +7,7 @@ install:
 	python3 -m pip install -e ".[all]"
 
 test:
-	python3 -m unittest discover -s tests -v
+	python3 -W error::ResourceWarning -m unittest discover -s tests -v
 
 clean:
 	rm -rf build dist *.egg-info wx_digest.egg-info .pytest_cache

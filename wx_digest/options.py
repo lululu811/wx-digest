@@ -11,6 +11,7 @@ class GlobalOptions:
     data_dir: str | None = None
     db_dir: str | None = None
     db_key: str | None = None
+    db_keys_file: str | None = None
     db_cache_dir: str | None = None
     wxid: str | None = None
     aes_key: str | None = None
@@ -23,6 +24,7 @@ class GlobalOptions:
             data_dir=ns.data_dir,
             db_dir=ns.db_dir,
             db_key=ns.db_key,
+            db_keys_file=getattr(ns, "db_keys_file", None),
             db_cache_dir=ns.db_cache_dir,
             wxid=ns.wxid,
             aes_key=ns.aes_key,
