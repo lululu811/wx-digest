@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      macos:
+        description: "Also run macos-latest job (subject to GitHub macOS runner queue capacity)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -15,8 +20,8 @@ concurrency:
 
 jobs:
   test:
-    runs-on: macos-latest
-    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
 
@@ -49,3 +54,28 @@ jobs:
         run: |
           python -m wx_digest --version
           python -m wx_digest mcp --print-config
+
+  test-macos:
+    if: github.event_name == 'workflow_dispatch' && inputs.macos
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.24"
+          cache-dependency-path: helper/go.sum
+
+      - name: Install Python package with extras
+        run: python -m pip install -e ".[all]"
+
+      - name: Build wxdat helper
+        run: make build-helper
+
+      - name: Run unit tests (strict ResourceWarning)
+        run: make test
